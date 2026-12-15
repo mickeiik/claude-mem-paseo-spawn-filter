@@ -8,6 +8,10 @@
 // (fake 200 {}) and strips the injected memory-context block, so nothing
 // reaches the worker and no memory is fed back — the same semantics the
 // launch-wrap discard path provides, without a dedicated server per agent.
+// Suppressed posts are buffered (bounded, per agent): if the verdict flips
+// to not-gated (detach + reload), the buffer flushes to the worker in
+// order, so the gated first turn is not lost. A buffer that never flips
+// expires silently, exactly like discarding.
 //
 // Fail-open everywhere: gate unreachable, verdict unknown, or any error
 // means traffic passes through untouched (counted normally).
@@ -34,6 +38,11 @@ const VERDICT_TIMEOUT_MS = 2_500;
 // the stale window; loopback revalidation per active session per minute is
 // negligible.
 const VERDICT_CACHE_TTL_MS = 60_000;
+// Suppressed-post buffer bounds (per agent key): detach-soon flows only
+// ever hold a turn or two; these caps are just runaway protection.
+const BUFFER_MAX_POSTS = 500;
+const BUFFER_MAX_BYTES = 5_000_000;
+const BUFFER_TTL_MS = 600_000;
 const MAX_VERDICT_CACHE = 1000;
 const PATCHED = Symbol.for("claude-mem-paseo-spawn-filter:fetch-patched");
 
@@ -56,8 +65,13 @@ function paseoManagedServer() {
   return /paseo-[0-9a-f]+\.mjs/.test(configContent);
 }
 
-const verdictCache = new Map(); // sessionID -> gated boolean
-const verdictInflight = new Map(); // sessionID -> Promise<boolean>
+const verdictCache = new Map(); // sessionID -> { gated, expiresAt, agentId }
+const verdictInflight = new Map(); // sessionID -> Promise<verdict state>
+// Suppressed capture posts buffered per agent (agentId from the gate
+// verdict, falling back to sessionID): survives session-id changes across
+// detach+reload, flushed when the verdict flips to known not-gated.
+// key -> { posts: [{url, body}], bytes, expiresAt }
+const suppressedBuffers = new Map();
 
 export default {
   id: "claude-mem-paseo-spawn-filter",
@@ -65,14 +79,55 @@ export default {
     const originalFetch = globalThis.fetch;
     if (typeof originalFetch !== "function") return async () => {};
 
-    function cacheVerdict(sessionID, gated) {
+    function cacheVerdict(sessionID, gated, agentId = null) {
       verdictCache.delete(sessionID);
-      verdictCache.set(sessionID, { gated, expiresAt: Date.now() + VERDICT_CACHE_TTL_MS });
+      verdictCache.set(sessionID, { gated, expiresAt: Date.now() + VERDICT_CACHE_TTL_MS, agentId });
       while (verdictCache.size > MAX_VERDICT_CACHE) {
         const oldest = verdictCache.keys().next().value;
         if (oldest === undefined) break;
         verdictCache.delete(oldest);
       }
+    }
+
+    function bufferPost(key, url, body) {
+      if (typeof body !== "string" || !body) return;
+      const now = Date.now();
+      let entry = suppressedBuffers.get(key);
+      if (entry && (now > entry.expiresAt || entry.posts.length >= BUFFER_MAX_POSTS || entry.bytes + body.length > BUFFER_MAX_BYTES)) {
+        // Bounded memory wins over completeness: drop the whole buffer
+        // (and this post) rather than growing without limit.
+        suppressedBuffers.delete(key);
+        console.warn(`[claude-mem-spawn-filter] suppressed buffer overflow/drop for key ${key}`);
+        return;
+      }
+      if (!entry) {
+        entry = { posts: [], bytes: 0, expiresAt: now + BUFFER_TTL_MS };
+        suppressedBuffers.set(key, entry);
+      }
+      entry.posts.push({ url, body });
+      entry.bytes += body.length;
+    }
+
+    async function flushBuffer(key) {
+      const entry = suppressedBuffers.get(key);
+      if (!entry || entry.posts.length === 0) return;
+      while (entry.posts.length > 0) {
+        const post = entry.posts[0];
+        try {
+          const response = await originalFetch(post.url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: post.body,
+            signal: abortAfter(5_000),
+          });
+          if (!response?.ok) break;
+        } catch {
+          break;
+        }
+        entry.posts.shift();
+        entry.bytes -= post.body.length;
+      }
+      if (entry.posts.length === 0) suppressedBuffers.delete(key);
     }
 
     async function fetchVerdict(sessionID) {
@@ -82,36 +137,52 @@ export default {
       );
       if (!response?.ok) throw new Error(`verdict http ${response?.status}`);
       const data = await response.json();
-      return { gated: data?.gated === true, known: data?.known === true };
+      return {
+        gated: data?.gated === true,
+        known: data?.known === true,
+        agentId: typeof data?.agentId === "string" ? data.agentId : null,
+      };
     }
 
-    function verdictFor(sessionID, forceRefresh = false) {
-      if (typeof sessionID !== "string" || !sessionID) return Promise.resolve(false);
+    async function verdictState(sessionID, forceRefresh = false) {
+      const unknown = { gated: false, known: false, agentId: null };
+      if (typeof sessionID !== "string" || !sessionID) return unknown;
       const cached = verdictCache.get(sessionID);
       if (cached && !forceRefresh) {
-        if (cached.expiresAt > Date.now()) return Promise.resolve(cached.gated);
+        if (cached.expiresAt > Date.now()) {
+          return { gated: cached.gated, known: true, agentId: cached.agentId ?? null };
+        }
         verdictCache.delete(sessionID);
       }
       const pending = verdictInflight.get(sessionID);
       if (pending) return pending;
       const request = (async () => {
         try {
-          const { gated, known } = await fetchVerdict(sessionID);
+          const { gated, known, agentId } = await fetchVerdict(sessionID);
+          // A known flip to not-gated (detach) flushes buffered suppressed
+          // posts for this agent BEFORE the caller proceeds, so the worker
+          // row exists before this turn's own posts. Transport errors and
+          // unknown answers never flush.
+          if (known && !gated && agentId) await flushBuffer(agentId);
           // Unknown answers are cached too (until expiry). Transport errors
           // are NOT cached and evict any stale entry: a later post retries
           // once the gate is back, and disabling the gate restores capture
           // within one TTL window.
-          cacheVerdict(sessionID, gated);
-          return gated;
+          cacheVerdict(sessionID, gated, agentId);
+          return { gated, known, agentId };
         } catch {
           verdictCache.delete(sessionID);
-          return false;
+          return unknown;
         } finally {
           verdictInflight.delete(sessionID);
         }
       })();
       verdictInflight.set(sessionID, request);
       return request;
+    }
+
+    async function verdictFor(sessionID, forceRefresh = false) {
+      return (await verdictState(sessionID, forceRefresh)).gated;
     }
 
     function fakeOk() {
@@ -121,7 +192,7 @@ export default {
       });
     }
 
-    async function sessionIdFromBody(input, init) {
+    async function sessionIdAndBody(input, init) {
       let text = null;
       if (typeof init?.body === "string") {
         text = init.body;
@@ -132,12 +203,15 @@ export default {
           text = null;
         }
       }
-      if (!text) return null;
+      if (!text) return { sessionID: null, text: null };
       try {
         const parsed = JSON.parse(text);
-        return typeof parsed?.contentSessionId === "string" ? parsed.contentSessionId : null;
+        return {
+          sessionID: typeof parsed?.contentSessionId === "string" ? parsed.contentSessionId : null,
+          text,
+        };
       } catch {
-        return null;
+        return { sessionID: null, text: null };
       }
     }
 
@@ -153,8 +227,16 @@ export default {
             pathname = null;
           }
           if (pathname && CAPTURE_PATHS.has(pathname)) {
-            const sessionID = await sessionIdFromBody(input, init);
-            if (sessionID && (await verdictFor(sessionID))) return fakeOk();
+            const { sessionID, text } = await sessionIdAndBody(input, init);
+            if (sessionID) {
+              const state = await verdictState(sessionID);
+              if (state.gated) {
+                bufferPost(state.agentId ?? sessionID, rawUrl, text);
+                return fakeOk();
+              }
+              // Not gated: verdictState already flushed any buffered
+              // suppressed posts for this agent on a known flip.
+            }
           }
         }
       } catch {

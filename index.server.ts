@@ -258,6 +258,14 @@ function createRegistry(dataDir: string) {
     return undefined;
   }
 
+  function findIdBySessionId(sessionId: string): string | null {
+    if (!sessionId) return null;
+    for (const [id, entry] of agents.entries()) {
+      if (entry.sessionId === sessionId) return id;
+    }
+    return null;
+  }
+
   function recentUnmappedCount(withinMs = 120_000): number {
     const cutoff = Date.now() - withinMs;
     let count = 0;
@@ -274,6 +282,7 @@ function createRegistry(dataDir: string) {
     mergeSeed,
     setSessionId,
     findBySessionId,
+    findIdBySessionId,
     recentUnmappedCount,
     persist: () => void persist().catch(() => {}),
     size: () => agents.size,
@@ -424,7 +433,10 @@ export default function contribute(server: PluginServerContext) {
       if (entry) {
         const gated = entry.parentAgentId !== null || entry.background;
         log("companion.verdict", { sessionId, gated });
-        return { gated, known: true };
+        // agentId is stable across session-id changes (reload after
+        // detach): the companion keys buffered suppressed posts by it and
+        // flushes them when the verdict flips to not-gated.
+        return { gated, known: true, agentId: registry.findIdBySessionId(sessionId) };
       }
       if (registry.recentUnmappedCount() === 0 || Date.now() >= deadline) {
         return { gated: false, known: false };
