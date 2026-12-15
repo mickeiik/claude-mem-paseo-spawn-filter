@@ -38,8 +38,9 @@ lives here, at the Paseo level, provider-agnostic.
 - **Keep**: user-launched Paseo agents (roots in the UI), for any provider, and
   sessions outside Paseo (interactive OpenCode sessions, for example).
 - **Not an integration**: it captures nothing and injects nothing. Gated agents
-  also receive no memory index, because their claude-mem traffic goes to the
-  discard listener instead of the worker.
+  also receive no memory index, because their claude-mem traffic is discarded
+  locally (companion interception on the shared server, or the discard
+  listener under the launch wrap) instead of reaching the worker.
 - **Unconditional**: it does not follow `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` or
   `CLAUDE_MEM_SKIP_AGENT_TYPES`, which govern native subagent observations at a
   different layer. Installing and enabling the plugin is the opt-in;
@@ -49,6 +50,14 @@ lives here, at the Paseo level, provider-agnostic.
   plugin's launch wrap and environment into the agent process and that provider's
   claude-mem client takes the worker URL from the environment; this is not yet
   tested for other providers.
+- **OpenCode companion (automatic)**: for the opencode provider, this plugin
+  automatically installs a small companion plugin
+  (`companion/claude-mem-paseo-spawn-filter.js`) into the OpenCode plugins
+  directory next to claude-mem. No manual steps and no restart: OpenCode
+  servers load it at the next prompt. Gated OpenCode sessions then run on the
+  shared server with capture suppressed in-process, instead of each getting a
+  dedicated server. Until the first post-install prompt proves coverage,
+  gated OpenCode opens use the launch-wrap fallback.
 - OpenCode-internal Task children (`explore`/`general` inside a session) are *not*
   this plugin's concern; the CT 124 filter (`pve-tools`, `claude-mem-filter`) drops
   those centrally for interactive sessions.
@@ -85,12 +94,19 @@ dropped even after detach, because their `background` flag is fixed at creation.
    `labels["paseo.parent-agent-id"]` rather than a direct `parentAgentId` field.
 2. `agent.open.before` (never throws — a throw fails the open): uses the open
    request's current `labels` as the authoritative parent link (with registry and
-   bounded snapshot fallbacks). For spawned/background agents, return a launch
-   **wrap** (transparent exec script) plus `env.CLAUDE_MEM_WORKER_URL` pointing at
-   a discard listener the plugin runs on loopback. A supporting provider starts
-   the wrapped session separately (verified with OpenCode, which gives it a
-   dedicated server carrying the hook env), so the claude-mem client inside
-   spawned agents posts to nowhere: not counted, and not memory-fed either.
+   bounded snapshot fallbacks). For spawned/background agents:
+   - **opencode + companion-covered:** return the request unchanged. The
+     companion (auto-installed, loaded at prompt time) suppresses capture
+     in-process on the shared server: it asks this plugin's loopback verdict
+     endpoint by OpenCode session id (mapping learned from snapshots at
+     `create.after`), fakes `200 {}` for capture posts, strips memory-context
+     blocks, and blanks `claude_mem_*` tool results for gated sessions.
+   - **Otherwise:** return a launch **wrap** (transparent exec script) plus
+     `env.CLAUDE_MEM_WORKER_URL` pointing at a discard listener the plugin runs
+     on loopback. A supporting provider starts the wrapped session separately
+     (verified with OpenCode, which gives it a dedicated server carrying the
+     hook env), so the claude-mem client inside spawned agents posts to
+     nowhere: not counted, and not memory-fed either.
    Roots open unwrapped, unchanged.
 3. Fail-open everywhere: unknown classification → unchanged request (counts
    normally). Rollout was log-only first, then enabled (see Status).
@@ -105,9 +121,15 @@ paseo plugin ls                     # claude-mem-paseo-spawn-filter should show 
 paseo plugin logs claude-mem-paseo-spawn-filter
 ```
 
-Per daemon machine: this workstation now; CT 123's Paseo (`dev` user) when its
-agents get enrolled in claude-mem. Rollback: `paseo plugin disable claude-mem-paseo-spawn-filter`
-(or `remove`); opens then proceed unwrapped.
+Installing this plugin also copies the companion into the OpenCode plugins
+directory (`~/.config/opencode/plugins/claude-mem-paseo-spawn-filter.js`)
+automatically. There is nothing else to install and no restart: OpenCode
+servers load the companion at their next prompt (verified live). Per daemon
+machine: this workstation now; CT 123's Paseo (`dev` user) when its agents get
+enrolled in claude-mem. Rollback: `paseo plugin disable claude-mem-paseo-spawn-filter`
+(or `remove`); opens then proceed unwrapped and the leftover companion fails
+open (traffic passes through) — delete the companion file to remove it
+completely.
 
 ## Status
 
@@ -158,37 +180,19 @@ Phase 2 implemented and verified live on the workstation
   state explicitly that this is not a claude-mem integration, that it is
   unconditional (it does not follow the subagent skip settings), and that it is
   provider-agnostic with OpenCode as the only end-to-end tested provider.
-- Phase 3 spike (branch `spike/companion-no-dedicated-servers`, not merged):
-  for OpenCode, a companion plugin auto-installed by the gate into the
-  OpenCode plugins dir suppresses capture in-process on the shared server
-  (loopback verdicts by session id; agent→session mapping learned from
-  snapshots at `create.after`, first attempt in tests). Verified live
-  2026-12-15: spawned test agents pre-restart correctly used the wrap
-  fallback (no CT 124 rows) with the restart notification sent; a scratch
-  OpenCode server session seeded as gated completed tool work with zero
-  CT 124 rows, no memory-context block visible to the agent (system-array
-  push proxy, hook-order independent), and blanked `claude_mem_search`
-  results, while an unseeded session recorded normally. Dedicated-server
-  heartbeats are excluded from coverage via their discard env var, so they
-  cannot fake shared-server coverage. The installed plugin was restored to
-  `main` afterwards; merging this (with auto-install stated at install
-  time) is the pending decision.
-- Wrapper variant (same branch, `companion/claude-mem-wrapper.js`): instead
-  of patching global fetch, a wrapper installed *as* `claude-mem.js`
-  imports the backed-up upstream bundle and proxies its `setup`/`server`
-  context, skipping original callbacks for gated sessions. Proven live in
-  an isolated config dir against the real bundle: gated session showed
-  `NO_MEMORY_BLOCK`, blanked search results, and zero worker capture or
-  inject hits; root session passed through fully. Gate-side swap/restore
-  logic is not implemented for this variant yet.
-- Restart findings (live, 2026-12-15): plugin loading is lazy per prompt.
-  A running OpenCode 2.5.1 server does not load a newly added or replaced
-  plugin file at session creation, but the **next prompt** hot-reloads it:
-  both swapping the wrapper over an installed `claude-mem.js` and adding a
-  brand-new companion file took effect at the following prompt in the same
-  session and in new locations, with no server restart. `paseo daemon
-  restart` does not restart a discovered external `--service` server (pid
-  unchanged; post-restart spawned agent still used wrap fallback), but no
-  restart of anything is required with prompt-time loading: coverage keys
-  on heartbeat *load* time, and the wrap fallback covers gated opens until
-  the first post-install prompt lands.
+- Phase 3 (companion, shipped): for OpenCode, the auto-installed companion
+  suppresses capture in-process on the shared server (loopback verdicts by
+  session id; agent→session mapping learned from snapshots at
+  `create.after`, first attempt in tests; dedicated-server heartbeats
+  excluded from coverage via their discard env var). Verified live
+  2026-12-15: wrap fallback with zero CT 124 rows before companion load; a
+  gated scratch session completed tool work with zero CT 124 rows, no
+  memory-context block visible to the agent, and blanked `claude_mem_search`
+  results, while unseeded sessions recorded normally. A
+  wrapper-around-claude-mem alternative was also live-proven and
+  deliberately not shipped (prototype in git history, commit `ead7dbd`).
+- Hot reload: plugin loading is lazy per prompt — a running OpenCode 2.5.1
+  server picks up added/replaced plugin files at the next prompt, with no
+  restart of OpenCode or Paseo. Coverage keys on heartbeat *load* time; the
+  wrap fallback covers gated opens until the first post-install prompt
+  lands.
