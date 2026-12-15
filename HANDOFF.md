@@ -1,4 +1,4 @@
-# Handoff brief — claude-mem-paseo-gate
+# Handoff brief — claude-mem-paseo-spawn-filter
 
 You are picking up an effort at the spike-complete stage. Read this file first,
 then `README.md`, then implement phase 2 as scoped below. Do not change behaviour

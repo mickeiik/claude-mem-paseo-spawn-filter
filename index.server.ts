@@ -35,8 +35,8 @@ import { pathToFileURL } from "node:url";
 // - opencode provider supports launchWrap; a wrapped session gets a dedicated
 //   server started with the final hook env.
 
-const TAG = "[claude-mem-paseo-gate]";
-const PLUGIN_ID = "claude-mem-paseo-gate";
+const TAG = "[claude-mem-paseo-spawn-filter]";
+const PLUGIN_ID = "claude-mem-paseo-spawn-filter";
 const PARENT_LABEL = "paseo.parent-agent-id";
 const DISCARD_HOST = "127.0.0.1";
 const DISCARD_PORT = 37999;

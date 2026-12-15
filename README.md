@@ -1,4 +1,4 @@
-# claude-mem-paseo-gate
+# claude-mem-paseo-spawn-filter
 
 A server-only [Paseo](https://paseo.sh) plugin that stops **Paseo agents spawned by
 another agent** from being counted as independent memory sessions by
@@ -73,15 +73,15 @@ dropped even after detach, because their `background` flag is fixed at creation.
 ## Install
 
 ```bash
-paseo plugin init --server-only /path/to/claude-mem-paseo-gate   # already scaffolded in this repo
-cd /path/to/claude-mem-paseo-gate && npm install && npm run typecheck
-paseo plugin install /path/to/claude-mem-paseo-gate
-paseo plugin ls                     # claude-mem-paseo-gate should show running
-paseo plugin logs claude-mem-paseo-gate
+paseo plugin init --server-only /path/to/claude-mem-paseo-spawn-filter   # already scaffolded in this repo
+cd /path/to/claude-mem-paseo-spawn-filter && npm install && npm run typecheck
+paseo plugin install /path/to/claude-mem-paseo-spawn-filter
+paseo plugin ls                     # claude-mem-paseo-spawn-filter should show running
+paseo plugin logs claude-mem-paseo-spawn-filter
 ```
 
 Per daemon machine: this workstation now; CT 123's Paseo (`dev` user) when its
-agents get enrolled in claude-mem. Rollback: `paseo plugin disable claude-mem-paseo-gate`
+agents get enrolled in claude-mem. Rollback: `paseo plugin disable claude-mem-paseo-spawn-filter`
 (or `remove`); opens then proceed unwrapped.
 
 ## Status
@@ -92,7 +92,7 @@ for the evidence list). Phase 2 implemented and verified live on the workstation
 `index.server.ts`):
 
 - Registry: persisted under
-  `~/.paseo/plugin-data/claude-mem-paseo-gate/registry.json`; first-hook seed via
+  `~/.paseo/plugin-data/claude-mem-paseo-spawn-filter/registry.json`; first-hook seed via
   the feature-detected internal `DaemonClient.fetchAgents` loaded 669 agents
   (416 with a parent, 3 background) and degraded cleanly when unavailable.
   `create.after`/`turn.*`/`close.after`/`archive.after` keep it current.
