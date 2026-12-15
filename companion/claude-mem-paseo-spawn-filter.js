@@ -85,10 +85,10 @@ export default {
       return { gated: data?.gated === true, known: data?.known === true };
     }
 
-    function verdictFor(sessionID) {
+    function verdictFor(sessionID, forceRefresh = false) {
       if (typeof sessionID !== "string" || !sessionID) return Promise.resolve(false);
       const cached = verdictCache.get(sessionID);
-      if (cached) {
+      if (cached && !forceRefresh) {
         if (cached.expiresAt > Date.now()) return Promise.resolve(cached.gated);
         verdictCache.delete(sessionID);
       }
@@ -223,10 +223,14 @@ export default {
     if (sessionHook) {
       // Prime the verdict cache at prompt time (same hook the claude-mem
       // plugin posts init from), so the fetch interception is usually a
-      // cache hit rather than a loopback round-trip mid-post.
+      // cache hit rather than a loopback round-trip mid-post. Always
+      // force-refresh here (and in the context hook): classification can
+      // change between turns (detach + reload makes a gated session a
+      // root), and the reload prompt must capture immediately, not after
+      // cache expiry. Tool posts within the turn reuse this fresh verdict.
       await register(() =>
         sessionHook("prompt", async (event) => {
-          if (event?.sessionID) void verdictFor(event.sessionID);
+          if (event?.sessionID) void verdictFor(event.sessionID, true);
         }),
       );
       // Strip the memory-context block for gated sessions, whichever hook
@@ -264,7 +268,7 @@ export default {
       await register(() =>
         sessionHook("context", async (event) => {
           if (!event?.sessionID || !Array.isArray(event.system)) return;
-          if (!(await verdictFor(event.sessionID))) return;
+          if (!(await verdictFor(event.sessionID, true))) return;
           for (let i = event.system.length - 1; i >= 0; i -= 1) {
             if (isMemoryPart(event.system[i])) event.system.splice(i, 1);
           }
