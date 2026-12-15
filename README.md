@@ -56,12 +56,8 @@ lives here, at the Paseo level, provider-agnostic.
   directory next to claude-mem. No manual steps and no restart: OpenCode
   servers load it at the next prompt. Gated OpenCode sessions then run on the
   shared server with capture suppressed in-process, instead of each getting a
-  dedicated server. The first gated spawn after install acts as a bounded
-  probe (unwrapped; its prompt loads the companion and the resulting
-  heartbeat proves coverage within seconds). Parallel spawns in that brief
-  window use the launch-wrap fallback, as does every spawn if the probe
-  heartbeat never arrives (one notification, then permanent fallback for
-  that companion version).
+  dedicated server. Until the first post-install prompt proves coverage,
+  gated OpenCode opens use the launch-wrap fallback.
 - OpenCode-internal Task children (`explore`/`general` inside a session) are *not*
   this plugin's concern; the CT 124 filter (`pve-tools`, `claude-mem-filter`) drops
   those centrally for interactive sessions.

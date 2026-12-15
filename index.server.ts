@@ -57,7 +57,6 @@ const GATE_MODE: "log-only" | "enabled" = "enabled";
 const COMPANION_FILENAME = "claude-mem-paseo-spawn-filter.js";
 const VERDICT_WAIT_MS = 1_500;
 const HEARTBEAT_TTL_MS = 45_000;
-const COMPANION_PROBE_TIMEOUT_MS = 90_000;
 
 const SNAPSHOT_TIMEOUT_MS = 500;
 const SNAPSHOT_HIT_TTL_MS = 60_000;
@@ -597,15 +596,13 @@ export default function contribute(server: PluginServerContext) {
     log("companion.installed", { path: dest, bytes: content.length });
   }
 
-  function companionFileMtime(): number | null {
+  function companionCovered(): boolean {
+    let fileMtime: number;
     try {
-      return statSync(companionDestPath()).mtimeMs;
+      fileMtime = statSync(companionDestPath()).mtimeMs;
     } catch {
-      return null;
+      return false;
     }
-  }
-
-  function companionCovered(fileMtime: number): boolean {
     const now = Date.now();
     for (const [id, beat] of heartbeats) {
       if (now - beat.lastSeenAt > HEARTBEAT_TTL_MS) heartbeats.delete(id);
@@ -624,45 +621,15 @@ export default function contribute(server: PluginServerContext) {
     // Every live companion instance must have loaded at or after the
     // companion file landed. Load time (not process start): servers
     // hot-reload plugins at prompt time, so an instance loaded after the
-    // file landed counts even in a long-running server process.
+    // file landed counts even in a long-running server process. Until the
+    // first post-install prompt anywhere, no instance qualifies and the
+    // wrap fallback covers gated opens.
     return Math.min(...live.map((beat) => beat.loadEpochMs)) >= fileMtime;
   }
 
-  // Bootstrap probe: with coverage unproven, the first gated OpenCode
-  // spawn goes unwrapped so its own first prompt can load the companion
-  // (prompt-time hot reload, verified live) — no unnecessary dedicated
-  // server. Its heartbeat then proves coverage for every later spawn.
-  // Parallel spawns during the probe window wrap (safe), and if no
-  // heartbeat proves loading within the probe timeout, this companion
-  // file version is marked failed: wrap fallback from then on, one
-  // notification. A new file mtime (update/reinstall) resets the probe.
-  let probeState: { fileMtime: number; openedAt: number } | null = null;
-  let probeFailedMtime: number | null = null;
-
-  function companionProbeAllowsUnwrapped(fileMtime: number): boolean {
-    const now = Date.now();
-    if (!probeState || probeState.fileMtime !== fileMtime) {
-      probeState = { fileMtime, openedAt: 0 };
-    }
-    if (probeFailedMtime === fileMtime) return false;
-    if (probeState.openedAt === 0) {
-      probeState.openedAt = now;
-      log("companion.probe_started", { fileMtime });
-      return true;
-    }
-    if (now - probeState.openedAt <= COMPANION_PROBE_TIMEOUT_MS) return false;
-    probeFailedMtime = fileMtime;
-    probeState.openedAt = 0;
-    log("companion.probe_failed", { fileMtime, timeoutMs: COMPANION_PROBE_TIMEOUT_MS });
-    void server.notifications
-      ?.send({
-        title: "Companion plugin is not loading in OpenCode servers",
-        body: "claude-mem Paseo spawn filter could not confirm its OpenCode companion loaded (no heartbeat after a gated spawn). Falling back to dedicated servers per gated agent. Check the companion file in the OpenCode plugins directory and your OpenCode version.",
-        key: "companion-probe-failed",
-      })
-      .catch((error) => log("companion.probe_notify_failed", { error: errorText(error) }));
-    return false;
-  }
+  // No restart notification: OpenCode servers hot-reload plugins at prompt
+  // time (verified live), so coverage arrives by itself at the next prompt
+  // and the wrap fallback covers the interval. Nothing to ask the user.
 
   // Provider launchWrap capability (docs: a wrap for a provider without it
   // fails the open). Feature-detected and cached; unknown means keep the
@@ -1056,23 +1023,14 @@ export default function contribute(server: PluginServerContext) {
       void ensureCompanionFile(pluginDir).catch(() => {});
     }
 
-    // OpenCode sessions on a companion-covered shared server need no wrap
-    // (the companion suppresses capture in-process). With coverage
-    // unproven, the first gated spawn acts as a bounded probe (unwrapped;
-    // its prompt hot-loads the companion and the resulting heartbeat
-    // proves coverage). Parallel spawns in the probe window and any spawn
-    // after a failed probe use the wrap+env fallback. No restart is ever
-    // required: servers reload plugins at prompt time (verified live).
-    if (request?.provider === "opencode") {
-      const fileMtime = companionFileMtime();
-      if (fileMtime !== null && companionCovered(fileMtime)) {
-        log("open.classify", { ...base, action: "companion-covered" });
-        return request;
-      }
-      if (fileMtime !== null && companionProbeAllowsUnwrapped(fileMtime)) {
-        log("open.classify", { ...base, action: "companion-probe" });
-        return request;
-      }
+    // Phase 3: OpenCode sessions on a companion-covered shared server need
+    // no wrap (the companion suppresses capture in-process). While coverage
+    // is unproven — companion just installed and no prompt has hot-loaded
+    // it yet — keep the wrap+env fallback. No restart is ever required:
+    // servers reload plugins at prompt time (verified live).
+    if (request?.provider === "opencode" && companionCovered()) {
+      log("open.classify", { ...base, action: "companion-covered" });
+      return request;
     }
 
     if (
