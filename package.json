@@ -9,7 +9,8 @@
     "index.server.ts",
     "index.server.tsx",
     "server/",
-    "wrapper.sh"
+    "wrapper.sh",
+    "companion/"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit"

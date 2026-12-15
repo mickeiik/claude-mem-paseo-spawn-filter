@@ -1,6 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServer, type Server } from "node:http";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -23,6 +23,15 @@ import { pathToFileURL } from "node:url";
 // Rollout: GATE_MODE starts at "log-only" (classification only, request
 // unchanged); flip to "enabled" only after live log-only verification.
 //
+// Phase 3 spike (branch spike/companion-no-dedicated-servers): for the
+// opencode provider, a companion OpenCode plugin (companion/, auto-installed
+// into the OpenCode plugins dir on load) suppresses capture in-process on
+// the shared server — verdicts by session id from the loopback listener,
+// backed by the agentId -> sessionId mapping learned from snapshots. While
+// coverage is unproven (companion just installed, shared server not yet
+// restarted), the wrap+env fallback above remains in force and the user is
+// notified once to restart Paseo. Non-opencode providers keep wrap+env.
+//
 // Verified live on Paseo 0.21.3 (2026-12-15 spike + phase 2):
 // - agent.create.after / agent.turn.* payloads carry agent.parentAgentId
 //   (null for user-launched roots, the spawning agent's id for spawns).
@@ -41,6 +50,14 @@ const PARENT_LABEL = "paseo.parent-agent-id";
 const DISCARD_HOST = "127.0.0.1";
 const DISCARD_PORT = 37999;
 const GATE_MODE: "log-only" | "enabled" = "enabled";
+// Phase 3 spike: OpenCode companion plugin (no dedicated server per gated
+// agent). The gate installs the companion into the OpenCode plugins dir and
+// serves verdicts; while no companion-covered shared server is proven, the
+// wrap+env fallback below remains the enforcement path.
+const COMPANION_FILENAME = "claude-mem-paseo-spawn-filter.js";
+const VERDICT_WAIT_MS = 1_500;
+const HEARTBEAT_TTL_MS = 45_000;
+const NOTIFY_THROTTLE_MS = 3_600_000;
 
 const SNAPSHOT_TIMEOUT_MS = 500;
 const SNAPSHOT_HIT_TTL_MS = 60_000;
@@ -98,7 +115,16 @@ type RegistryEntry = {
   background: boolean;
   seenAt: string;
   source: "event" | "persisted" | "seed";
+  sessionId: string | null;
 };
+
+function sessionIdFromSnapshot(snapshot: any): string | null {
+  return (
+    normalizeId(snapshot?.runtimeInfo?.sessionId) ??
+    normalizeId(snapshot?.persistence?.sessionId) ??
+    normalizeId(snapshot?.persistence?.nativeHandle)
+  );
+}
 
 function createRegistry(dataDir: string) {
   const filePath = join(dataDir, "registry.json");
@@ -118,6 +144,7 @@ function createRegistry(dataDir: string) {
           background: item?.background === true,
           seenAt: typeof item?.seenAt === "string" ? item.seenAt : new Date(0).toISOString(),
           source: "persisted",
+          sessionId: normalizeId(item?.sessionId),
         });
       }
       log("registry.loaded", { path: filePath, count: agents.size });
@@ -139,6 +166,7 @@ function createRegistry(dataDir: string) {
         parentAgentId: entry.parentAgentId,
         background: entry.background,
         seenAt: entry.seenAt,
+        sessionId: entry.sessionId,
       }));
     const run = writeChain.then(async () => {
       await mkdir(dirname(filePath), { recursive: true });
@@ -165,22 +193,44 @@ function createRegistry(dataDir: string) {
       background,
       seenAt: new Date().toISOString(),
       source: "event",
+      sessionId: previous?.sessionId ?? null,
     });
     return true;
   }
 
-  function mergeSeed(items: Array<{ id: string; parentAgentId: string | null; background: boolean; seenAt: string }>) {
+  function mergeSeed(
+    items: Array<{
+      id: string;
+      parentAgentId: string | null;
+      background: boolean;
+      seenAt: string;
+      sessionId?: string | null;
+    }>,
+  ) {
     let changed = false;
     for (const item of items) {
       if (!item.id) continue;
       const previous = agents.get(item.id);
-      if (previous?.source === "event") continue;
-      if (!previous || previous.parentAgentId !== item.parentAgentId || previous.background !== item.background) {
+      if (previous?.source === "event") {
+        if (!previous.sessionId && item.sessionId) {
+          previous.sessionId = item.sessionId;
+          changed = true;
+        }
+        continue;
+      }
+      const sessionId = item.sessionId ?? previous?.sessionId ?? null;
+      if (
+        !previous ||
+        previous.parentAgentId !== item.parentAgentId ||
+        previous.background !== item.background ||
+        previous.sessionId !== sessionId
+      ) {
         agents.set(item.id, {
           parentAgentId: item.parentAgentId,
           background: item.background,
           seenAt: item.seenAt,
           source: "seed",
+          sessionId,
         });
         changed = true;
       } else {
@@ -191,11 +241,41 @@ function createRegistry(dataDir: string) {
     return changed;
   }
 
+  function setSessionId(id: string, sessionId: string | null): boolean {
+    const normalized = normalizeId(sessionId);
+    if (!id || !normalized) return false;
+    const entry = agents.get(id);
+    if (!entry || entry.sessionId === normalized) return false;
+    entry.sessionId = normalized;
+    void persist().catch(() => {});
+    return true;
+  }
+
+  function findBySessionId(sessionId: string): RegistryEntry | undefined {
+    if (!sessionId) return undefined;
+    for (const entry of agents.values()) {
+      if (entry.sessionId === sessionId) return entry;
+    }
+    return undefined;
+  }
+
+  function recentUnmappedCount(withinMs = 120_000): number {
+    const cutoff = Date.now() - withinMs;
+    let count = 0;
+    for (const entry of agents.values()) {
+      if (!entry.sessionId && Date.parse(entry.seenAt) > cutoff) count += 1;
+    }
+    return count;
+  }
+
   load();
   return {
     get: (id: string) => agents.get(id),
     recordEvent,
     mergeSeed,
+    setSessionId,
+    findBySessionId,
+    recentUnmappedCount,
     persist: () => void persist().catch(() => {}),
     size: () => agents.size,
   };
@@ -320,26 +400,89 @@ export default function contribute(server: PluginServerContext) {
   const dataDir = pluginDataDir();
   const registry = createRegistry(dataDir);
 
-  // --- Loopback discard listener -------------------------------------------------
+  // --- Loopback listener: discard sink + companion verdict/hello routes -------
+  // The discard sink serves the wrap+env fallback (non-OpenCode providers and
+  // OpenCode before the companion is loaded). The /gate/* routes serve the
+  // companion: verdicts keyed by OpenCode session id, and heartbeats that
+  // prove which server instances have the companion loaded.
   const discardState = { ready: false, hits: 0, lastError: null as string | null };
+  const heartbeats = new Map<
+    string,
+    { serverStartEpochMs: number; lastSeenAt: number; paseoManaged: boolean }
+  >();
   let discardServer: Server | null = null;
+
+  async function handleVerdict(sessionId: string) {
+    const deadline = Date.now() + VERDICT_WAIT_MS;
+    for (;;) {
+      const entry = registry.findBySessionId(sessionId);
+      if (entry) {
+        return {
+          gated: entry.parentAgentId !== null || entry.background,
+          known: true,
+        };
+      }
+      if (registry.recentUnmappedCount() === 0 || Date.now() >= deadline) {
+        return { gated: false, known: false };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 75));
+    }
+  }
+
   try {
     discardServer = createServer((req, res) => {
-      try {
-        req.resume();
-        discardState.hits += 1;
-        if (discardState.hits <= 20 || discardState.hits % 100 === 0) {
-          log("discard.hit", { method: req.method ?? null, path: req.url ?? null, hits: discardState.hits });
-        }
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end("{}");
-      } catch {
+      void (async () => {
         try {
-          res.destroy();
+          const url = new URL(req.url ?? "/", `http://${DISCARD_HOST}:${DISCARD_PORT}`);
+          if (url.pathname === "/gate/verdict") {
+            const verdict = await handleVerdict(url.searchParams.get("sessionId") ?? "");
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(verdict));
+            return;
+          }
+          if (url.pathname === "/gate/hello" && req.method === "POST") {
+            const chunks: Buffer[] = [];
+            let size = 0;
+            for await (const chunk of req) {
+              size += (chunk as Buffer).length;
+              if (size <= 8192) chunks.push(chunk as Buffer);
+            }
+            try {
+              const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<
+                string,
+                unknown
+              >;
+              const instanceId = normalizeId(body.instanceId);
+              const serverStart = body.serverStartEpochMs;
+              if (instanceId && typeof serverStart === "number" && Number.isFinite(serverStart)) {
+                heartbeats.set(instanceId, {
+                  serverStartEpochMs: serverStart,
+                  lastSeenAt: Date.now(),
+                  paseoManaged: body.paseoManaged === true,
+                });
+              }
+            } catch {
+              // Malformed hello: still answer 200 {}, companion ignores it.
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end("{}");
+            return;
+          }
+          req.resume();
+          discardState.hits += 1;
+          if (discardState.hits <= 20 || discardState.hits % 100 === 0) {
+            log("discard.hit", { method: req.method ?? null, path: req.url ?? null, hits: discardState.hits });
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("{}");
         } catch {
-          // ignore
+          try {
+            res.destroy();
+          } catch {
+            // ignore
+          }
         }
-      }
+      })();
     });
     discardServer.on("error", (error) => {
       discardState.ready = false;
@@ -384,6 +527,7 @@ export default function contribute(server: PluginServerContext) {
         }
         pluginDir = found;
         log("plugin.dir.resolved", { path: pluginDir, wrapper: join(pluginDir, "wrapper.sh") });
+        void ensureCompanionFile(found).catch(() => {});
         return pluginDir;
       } catch (error) {
         log("plugin.dir.failed", { error: errorText(error) });
@@ -400,6 +544,129 @@ export default function contribute(server: PluginServerContext) {
   // Start resolving the plugin directory at load so open.before rarely waits.
   void resolvePluginDir().catch(() => {});
 
+  // --- Companion installation + coverage -----------------------------------------
+  // No manual steps for the user: on load the gate copies the companion into
+  // the OpenCode plugins dir (next to claude-mem.js). The companion only
+  // takes effect in servers started afterwards, hence the one-time Paseo
+  // restart the notification asks for. Until coverage is proven, gated
+  // OpenCode opens keep the wrap+env fallback.
+  function companionDestPath(): string {
+    const configDir = process.env.OPENCODE_CONFIG_DIR
+      ? process.env.OPENCODE_CONFIG_DIR
+      : join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode");
+    return join(configDir, "plugins", COMPANION_FILENAME);
+  }
+
+  let companionEnsuredForDir: string | null = null;
+
+  async function ensureCompanionFile(dir: string): Promise<void> {
+    if (companionEnsuredForDir === dir) return;
+    const source = join(dir, "companion", COMPANION_FILENAME);
+    let content: string;
+    try {
+      content = readFileSync(source, "utf8");
+    } catch (error) {
+      log("companion.source_missing", { source, error: errorText(error) });
+      return;
+    }
+    const dest = companionDestPath();
+    try {
+      const existing = readFileSync(dest, "utf8");
+      if (existing === content) {
+        companionEnsuredForDir = dir;
+        return;
+      }
+    } catch {
+      // Missing or unreadable: (re)write below.
+    }
+    await mkdir(dirname(dest), { recursive: true });
+    const temp = `${dest}.${process.pid}.tmp`;
+    await writeFile(temp, content);
+    await rename(temp, dest);
+    companionEnsuredForDir = dir;
+    log("companion.installed", { path: dest, bytes: content.length });
+  }
+
+  function companionCovered(): boolean {
+    let fileMtime: number;
+    try {
+      fileMtime = statSync(companionDestPath()).mtimeMs;
+    } catch {
+      return false;
+    }
+    const now = Date.now();
+    for (const [id, beat] of heartbeats) {
+      if (now - beat.lastSeenAt > HEARTBEAT_TTL_MS) heartbeats.delete(id);
+    }
+    const live = [...heartbeats.values()].filter((beat) => beat.paseoManaged);
+    if (live.length === 0) return false;
+    // Every live Paseo-managed companion instance must have started at or
+    // after the companion file landed. A shared server started before the
+    // file existed keeps heartbeating with an older start and blocks
+    // coverage (wrap fallback) until it restarts; a fresh dedicated server
+    // alone cannot fake coverage while that older shared server is live.
+    return Math.min(...live.map((beat) => beat.serverStartEpochMs)) >= fileMtime;
+  }
+
+  let lastCompanionNotifyAt = 0;
+
+  function maybeNotifyCompanionRestart() {
+    const now = Date.now();
+    if (now - lastCompanionNotifyAt < NOTIFY_THROTTLE_MS) return;
+    lastCompanionNotifyAt = now;
+    void server.notifications
+      ?.send({
+        title: "Restart Paseo once to activate companion filtering",
+        body: "claude-mem Paseo spawn filter installed its OpenCode companion. Restart Paseo once so the shared OpenCode server loads it; until then gated agents use dedicated fallback servers.",
+        key: "companion-restart",
+      })
+      .then((result) => log("companion.notify", { status: result?.status ?? "unknown" }))
+      .catch((error) => log("companion.notify_failed", { error: errorText(error) }));
+  }
+
+  // Provider launchWrap capability (docs: a wrap for a provider without it
+  // fails the open). Feature-detected and cached; unknown means keep the
+  // current wrap behaviour for built-in providers.
+  let launchWrapByProvider: Map<string, boolean> | null = null;
+  let providerCapsInFlight: Promise<void> | null = null;
+
+  function ensureProviderCaps(paseo: any): Promise<void> {
+    if (launchWrapByProvider || providerCapsInFlight) return providerCapsInFlight ?? Promise.resolve();
+    if (typeof paseo?.providers?.snapshot !== "function") return Promise.resolve();
+    providerCapsInFlight = (async () => {
+      try {
+        const result = await withTimeout(
+          Promise.resolve().then(() => paseo.providers.snapshot()),
+          1_000,
+        );
+        if (result.kind !== "value") return;
+        const entries: any[] = Array.isArray(result.value)
+          ? result.value
+          : Array.isArray((result.value as any)?.entries)
+            ? (result.value as any).entries
+            : Array.isArray((result.value as any)?.providers)
+              ? (result.value as any).providers
+              : [];
+        const caps = new Map<string, boolean>();
+        for (const entry of entries) {
+          const provider = normalizeId(entry?.provider ?? entry?.id);
+          if (provider && typeof entry?.launchWrap === "boolean") {
+            caps.set(provider, entry.launchWrap);
+          }
+        }
+        if (caps.size > 0) {
+          launchWrapByProvider = caps;
+          log("provider.caps", { launchWrap: Object.fromEntries(caps) });
+        }
+      } catch {
+        // Capability check is best-effort; default to current behaviour.
+      } finally {
+        providerCapsInFlight = null;
+      }
+    })();
+    return providerCapsInFlight;
+  }
+
   // --- Registry seeding at first hook --------------------------------------------
   let seedPromise: Promise<void> | null = null;
 
@@ -412,7 +679,13 @@ export default function contribute(server: PluginServerContext) {
         return;
       }
       try {
-        const rows: Array<{ id: string; parentAgentId: string | null; background: boolean; seenAt: string }> = [];
+        const rows: Array<{
+          id: string;
+          parentAgentId: string | null;
+          background: boolean;
+          seenAt: string;
+          sessionId: string | null;
+        }> = [];
         let cursor: string | undefined;
         for (let page = 0; page < SEED_MAX_PAGES; page += 1) {
           const result = await daemon.fetchAgents({
@@ -429,6 +702,7 @@ export default function contribute(server: PluginServerContext) {
               parentAgentId: normalizeId(agent.parentAgentId) ?? parentFromLabels(agent.labels),
               background: agent.background === true,
               seenAt: typeof agent.updatedAt === "string" ? agent.updatedAt : new Date().toISOString(),
+              sessionId: sessionIdFromSnapshot(agent),
             });
           }
           const next =
@@ -454,17 +728,22 @@ export default function contribute(server: PluginServerContext) {
   }
 
   // --- Snapshot fallback (bounded + cached) --------------------------------------
-  type SnapshotInfo = { parentAgentId: string | null; background: boolean };
+  type SnapshotInfo = {
+    parentAgentId: string | null;
+    background: boolean;
+    sessionId: string | null;
+  };
   type SnapshotState = "hit" | "miss" | "timeout" | "error" | "cached" | "unavailable";
   const snapshotCache = new Map<string, { info: SnapshotInfo | null; expiresAt: number }>();
 
   async function lookupSnapshot(
     paseo: any,
     agentId: string,
+    options?: { bypassCache?: boolean },
   ): Promise<{ info: SnapshotInfo | null; state: SnapshotState; error?: string }> {
     const now = Date.now();
     const cached = snapshotCache.get(agentId);
-    if (cached && cached.expiresAt > now) {
+    if (!options?.bypassCache && cached && cached.expiresAt > now) {
       return { info: cached.info, state: cached.info ? "cached" : "miss" };
     }
     try {
@@ -494,6 +773,7 @@ export default function contribute(server: PluginServerContext) {
         parentAgentId:
           normalizeId((snapshot as any).parentAgentId) ?? parentFromLabels((snapshot as any).labels),
         background: (snapshot as any).background === true,
+        sessionId: sessionIdFromSnapshot(snapshot),
       };
       snapshotCache.set(agentId, { info, expiresAt: now + SNAPSHOT_HIT_TTL_MS });
       while (snapshotCache.size > SNAPSHOT_CACHE_LIMIT) {
@@ -506,6 +786,44 @@ export default function contribute(server: PluginServerContext) {
       snapshotCache.set(agentId, { info: null, expiresAt: now + SNAPSHOT_MISS_TTL_MS });
       return { info: null, state: "error", error: errorText(error) };
     }
+  }
+
+  // --- Session-id mapping learner (agentId -> OpenCode session id)--------------
+  // The companion verdict endpoint answers by OpenCode session id, so the
+  // gate must learn which session belongs to which Paseo agent. By the time
+  // create.after fires, the provider has created and persisted its session,
+  // so a snapshot refresh should already carry runtimeInfo.sessionId; retry
+  // briefly in case it lands a moment later. Detached and bounded: verdict
+  // queries additionally wait for pending mappings (see the listener).
+  const learning = new Set<string>();
+
+  function learnSessionId(agentId: string, paseo: any) {
+    if (!agentId || learning.has(agentId)) return;
+    if (registry.get(agentId)?.sessionId) return;
+    learning.add(agentId);
+    void (async () => {
+      try {
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          if (registry.get(agentId)?.sessionId) return;
+          const snap = await lookupSnapshot(paseo, agentId, { bypassCache: true });
+          if (snap.info?.sessionId && registry.setSessionId(agentId, snap.info.sessionId)) {
+            const entry = registry.get(agentId);
+            log("session.mapped", {
+              agentId,
+              sessionId: snap.info.sessionId,
+              gated: (entry?.parentAgentId ?? null) !== null || entry?.background === true,
+              attempts: attempt + 1,
+            });
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      } catch {
+        // Mapping is best-effort; verdicts fail open to not-gated.
+      } finally {
+        learning.delete(agentId);
+      }
+    })();
   }
 
   // --- Live agent updates (keeps registry fresh on detach / label changes) -------
@@ -646,6 +964,7 @@ export default function contribute(server: PluginServerContext) {
         if (agentId) {
           registryUpdated = registry.recordEvent(agentId, parentAgentId, background);
           if (registryUpdated) registry.persist();
+          if (snap.info.sessionId) registry.setSessionId(agentId, snap.info.sessionId);
         }
       } else {
         source.push(`snapshot.${snap.state}`);
@@ -689,6 +1008,35 @@ export default function contribute(server: PluginServerContext) {
 
     if (GATE_MODE !== "enabled") {
       log("open.classify", { ...base, action: "log-only" });
+      return request;
+    }
+
+    void ensureProviderCaps(paseo);
+    if (pluginDir && companionEnsuredForDir !== pluginDir) {
+      void ensureCompanionFile(pluginDir).catch(() => {});
+    }
+
+    // Phase 3: OpenCode sessions on a companion-covered shared server need
+    // no wrap (the companion suppresses capture in-process). While coverage
+    // is unproven — companion just installed, shared server not yet
+    // restarted — keep the wrap+env fallback and tell the user once.
+    if (request?.provider === "opencode" && companionCovered()) {
+      log("open.classify", { ...base, action: "companion-covered" });
+      return request;
+    }
+    if (request?.provider === "opencode") {
+      maybeNotifyCompanionRestart();
+    }
+
+    if (
+      request?.provider &&
+      launchWrapByProvider?.get(request.provider) === false
+    ) {
+      log("open.classify", {
+        ...base,
+        action: "unchanged",
+        skipReason: "launchwrap-unsupported",
+      });
       return request;
     }
 
@@ -743,6 +1091,7 @@ export default function contribute(server: PluginServerContext) {
         workspaceId: agent.workspaceId,
       });
       recordAgent(agent);
+      if (agent.provider === "opencode") learnSessionId(agent.id, paseo);
     } catch (error) {
       log("create.after.error", { error: errorText(error) });
     }
@@ -777,6 +1126,7 @@ export default function contribute(server: PluginServerContext) {
     try {
       log("turn.before", { id: agent.id, parentAgentId: agent.parentAgentId, turnId });
       recordAgent(agent);
+      if (agent.provider === "opencode") learnSessionId(agent.id, paseo);
     } catch (error) {
       log("turn.before.error", { error: errorText(error) });
     }
