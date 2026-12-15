@@ -158,3 +158,18 @@ Phase 2 implemented and verified live on the workstation
   state explicitly that this is not a claude-mem integration, that it is
   unconditional (it does not follow the subagent skip settings), and that it is
   provider-agnostic with OpenCode as the only end-to-end tested provider.
+- Phase 3 spike (branch `spike/companion-no-dedicated-servers`, not merged):
+  for OpenCode, a companion plugin auto-installed by the gate into the
+  OpenCode plugins dir suppresses capture in-process on the shared server
+  (loopback verdicts by session id; agent→session mapping learned from
+  snapshots at `create.after`, first attempt in tests). Verified live
+  2026-12-15: spawned test agents pre-restart correctly used the wrap
+  fallback (no CT 124 rows) with the restart notification sent; a scratch
+  OpenCode server session seeded as gated completed tool work with zero
+  CT 124 rows, no memory-context block visible to the agent (system-array
+  push proxy, hook-order independent), and blanked `claude_mem_search`
+  results, while an unseeded session recorded normally. Dedicated-server
+  heartbeats are excluded from coverage via their discard env var, so they
+  cannot fake shared-server coverage. The installed plugin was restored to
+  `main` afterwards; merging this (with auto-install stated at install
+  time) is the pending decision.
