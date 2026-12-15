@@ -232,8 +232,38 @@ export default {
         }),
       );
       // Strip the memory-context block for gated sessions, whichever hook
-      // order the host runs us in relative to the claude-mem plugin: if we
-      // run after it, the tagged part is already pushed and we remove it.
+      // order the host runs us in relative to the claude-mem plugin.
+      // After-order: the tagged part is already pushed, remove it.
+      // Before-order: wrap the shared system array so a later push of a
+      // tagged part (by the claude-mem plugin's own context hook) is
+      // swallowed. Verified live needed: ALS tagging alone did not
+      // propagate across hooks in the real host.
+      const isMemoryPart = (part) =>
+        part?.type === "text" &&
+        typeof part.text === "string" &&
+        part.text.startsWith(MEMORY_CONTEXT_OPEN);
+      const installPushFilter = (system) => {
+        if (system.__spawnFilterProxy) return system;
+        const proxy = new Proxy(system, {
+          get(target, prop) {
+            if (prop === "push") {
+              return (...items) =>
+                Array.prototype.push.apply(
+                  target,
+                  items.filter((part) => !isMemoryPart(part)),
+                );
+            }
+            const value = Reflect.get(target, prop);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        try {
+          Object.defineProperty(proxy, "__spawnFilterProxy", { value: true });
+        } catch {
+          // Non-extensible array: proxy still filters pushes.
+        }
+        return proxy;
+      };
       await register(() =>
         sessionHook("context", async (event) => {
           if (!event?.sessionID || !Array.isArray(event.system)) return;
@@ -241,11 +271,9 @@ export default {
           als?.enterWith({ sessionID: event.sessionID, gated });
           if (!gated) return;
           for (let i = event.system.length - 1; i >= 0; i -= 1) {
-            const part = event.system[i];
-            if (part?.type === "text" && typeof part.text === "string" && part.text.startsWith(MEMORY_CONTEXT_OPEN)) {
-              event.system.splice(i, 1);
-            }
+            if (isMemoryPart(event.system[i])) event.system.splice(i, 1);
           }
+          event.system = installPushFilter(event.system);
         }),
       );
     }
