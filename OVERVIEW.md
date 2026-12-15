@@ -15,9 +15,9 @@ agents recorded normally again.
 
 When installed, this plugin automatically copies a small companion plugin into
 the OpenCode plugins directory on the host. No manual steps or restart are
-needed: OpenCode servers load it at the next prompt. Until then, gated OpenCode
-agents briefly use a dedicated fallback server per agent. Gated OpenCode
-sessions then run on the shared server with no extra server process.
+needed: OpenCode servers load it at the next prompt. Gated OpenCode sessions
+then run on the shared server with no extra server process. The first gated
+agent after installation confirms activation automatically within seconds.
 
 Tested end-to-end with OpenCode agents in Paseo. For other Paseo providers it
 should work the same way, provided the provider passes the plugin's launch wrap
