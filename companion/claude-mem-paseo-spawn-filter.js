@@ -23,6 +23,10 @@ const CAPTURE_PATHS = new Set([
   "/api/sessions/observations",
   "/api/sessions/summarize",
 ]);
+// Context fetches carry no session id (cwd only). They are suppressed via
+// AsyncLocalStorage tagging from our prompt/context hooks when gated; the
+// context-hook strip below covers the opposite hook ordering.
+const INJECT_PATHS = new Set(["/api/context/inject", "/api/context/semantic"]);
 const MEMORY_CONTEXT_OPEN = "<claude-mem-context>";
 const HELLO_INTERVAL_MS = 15_000;
 const VERDICT_TIMEOUT_MS = 2_500;
@@ -56,6 +60,14 @@ export default {
   async setup(ctx) {
     const originalFetch = globalThis.fetch;
     if (typeof originalFetch !== "function") return async () => {};
+
+    let als = null;
+    try {
+      const { AsyncLocalStorage } = await import("node:async_hooks");
+      als = new AsyncLocalStorage();
+    } catch {
+      als = null;
+    }
 
     function cacheVerdict(sessionID, gated) {
       verdictCache.delete(sessionID);
@@ -143,6 +155,12 @@ export default {
             const sessionID = await sessionIdFromBody(input, init);
             if (sessionID && (await verdictFor(sessionID))) return fakeOk();
           }
+          if (pathname && INJECT_PATHS.has(pathname) && als?.getStore()?.gated) {
+            return new Response("", {
+              status: 200,
+              headers: { "content-type": "text/plain" },
+            });
+          }
         }
       } catch {
         // Never break the host's own fetch: fall through to the original.
@@ -208,7 +226,9 @@ export default {
       // cache hit rather than a loopback round-trip mid-post.
       await register(() =>
         sessionHook("prompt", async (event) => {
-          if (event?.sessionID) void verdictFor(event.sessionID);
+          if (!event?.sessionID) return;
+          const gated = await verdictFor(event.sessionID);
+          als?.enterWith({ sessionID: event.sessionID, gated });
         }),
       );
       // Strip the memory-context block for gated sessions, whichever hook
@@ -217,7 +237,9 @@ export default {
       await register(() =>
         sessionHook("context", async (event) => {
           if (!event?.sessionID || !Array.isArray(event.system)) return;
-          if (!(await verdictFor(event.sessionID))) return;
+          const gated = await verdictFor(event.sessionID);
+          als?.enterWith({ sessionID: event.sessionID, gated });
+          if (!gated) return;
           for (let i = event.system.length - 1; i >= 0; i -= 1) {
             const part = event.system[i];
             if (part?.type === "text" && typeof part.text === "string" && part.text.startsWith(MEMORY_CONTEXT_OPEN)) {

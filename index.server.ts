@@ -417,10 +417,9 @@ export default function contribute(server: PluginServerContext) {
     for (;;) {
       const entry = registry.findBySessionId(sessionId);
       if (entry) {
-        return {
-          gated: entry.parentAgentId !== null || entry.background,
-          known: true,
-        };
+        const gated = entry.parentAgentId !== null || entry.background;
+        log("companion.verdict", { sessionId, gated });
+        return { gated, known: true };
       }
       if (registry.recentUnmappedCount() === 0 || Date.now() >= deadline) {
         return { gated: false, known: false };
