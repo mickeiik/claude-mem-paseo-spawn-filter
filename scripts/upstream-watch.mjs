@@ -181,6 +181,68 @@ export function parseIssueMarker(body) {
   };
 }
 
+export function mentionTransitionKey(fingerprint, typecheckOutcome) {
+  const fp = assertString(fingerprint, "fingerprint");
+  if (!/^[0-9a-f]{6,64}$/.test(fp)) throw new Error("fingerprint must be lowercase hex");
+  return `${fp}-${normalizeTypecheckOutcome(typecheckOutcome)}`;
+}
+
+export function formatMentionMarker(mentionKey) {
+  const key = assertString(mentionKey, "mentionKey");
+  if (!/^[0-9a-f]{6,64}-(?:success|failure|not-run)$/.test(key)) {
+    throw new Error("mentionKey must be <hex-fingerprint>-<typecheck-outcome>");
+  }
+  return `<!-- upstream-watch-mention:${key} -->`;
+}
+
+export function formatPendingMentionMarker(mentionKey, commentBody) {
+  formatMentionMarker(mentionKey);
+  const body = assertString(commentBody, "commentBody");
+  const encoded = Buffer.from(body, "utf8").toString("base64url");
+  return `<!-- upstream-watch-pending-mention:${mentionKey} body=${encoded} -->`;
+}
+
+export function parsePendingMention(body) {
+  if (typeof body !== "string") return null;
+  const marker = body.match(
+    /<!--\s*upstream-watch-pending-mention:([0-9a-f]{6,64}-(?:success|failure|not-run))\s+body=([A-Za-z0-9_-]+)\s*-->/,
+  );
+  if (!marker) return null;
+  try {
+    const commentBody = Buffer.from(marker[2], "base64url").toString("utf8");
+    if (!commentBody.trim()) return null;
+    return { mentionKey: marker[1], commentBody };
+  } catch {
+    return null;
+  }
+}
+
+export function stripPendingMentionMarkers(body) {
+  return String(body ?? "")
+    .split(/\r?\n/)
+    .filter(
+      (line) =>
+        !/^\s*<!--\s*upstream-watch-pending-mention:[0-9a-f]{6,64}-(?:success|failure|not-run)\s+body=[A-Za-z0-9_-]+\s*-->\s*$/.test(
+          line,
+        ),
+    )
+    .join("\n");
+}
+
+export function hasPostedMentionComment(comments, mentionKey) {
+  if (!Array.isArray(comments)) {
+    throw new Error("GitHub API issue comments: expected an array");
+  }
+  const marker = formatMentionMarker(mentionKey);
+  return comments.some(
+    (comment) =>
+      comment &&
+      typeof comment === "object" &&
+      typeof comment.body === "string" &&
+      comment.body.includes(marker),
+  );
+}
+
 export function selectLatestOpenCodeRelease(releases) {
   if (!Array.isArray(releases)) {
     throw new Error("OpenCode releases: expected an array");
@@ -224,12 +286,18 @@ export function buildIssueBody({
   checkedAt = new Date().toISOString(),
   repository = null,
   workflowRunUrl = null,
+  pendingMention = null,
 }) {
   const versions = versionsFromReport(report);
   const outcome = normalizeTypecheckOutcome(typecheckOutcome);
   const lines = [];
   lines.push(formatMarker(fingerprint, versions));
   lines.push(`<!-- upstream-watch-typecheck:${outcome} -->`);
+  if (pendingMention) {
+    lines.push(
+      formatPendingMentionMarker(pendingMention.mentionKey, pendingMention.commentBody),
+    );
+  }
   lines.push(`_Last checked: ${checkedAt}_`);
   if (workflowRunUrl && /^https?:\/\//.test(String(workflowRunUrl))) {
     lines.push(`_Workflow run: ${workflowRunUrl}_`);
@@ -272,10 +340,10 @@ export function buildIssueBody({
   }
   lines.push("");
   const llmDocs = repository
-    ? `https://github.com/${repository}/blob/main/docs/maintenance/LLM.md`
-    : "docs/maintenance/LLM.md";
+    ? `https://github.com/${repository}/blob/main/docs/maintenance/LLM/README.md`
+    : "docs/maintenance/LLM/README.md";
   lines.push(
-    `Maintenance workflow, prompts, and handoff contract: [docs/maintenance/LLM.md](${llmDocs}).`,
+    `Maintenance workflow, prompts, and handoff contract: [docs/maintenance/LLM/README.md](${llmDocs}).`,
   );
   lines.push(
     "The watcher does not use an LLM, does not modify the repository, and does not tag or release.",
@@ -341,8 +409,9 @@ export function buildOwnerComment({
   }
   lines.push("");
   lines.push(
-    "See the rolling `upstream-watch` issue for the full table and next steps (`docs/maintenance/LLM.md`).",
+    "See the rolling `upstream-watch` issue for the full table and next steps (`docs/maintenance/LLM/README.md`).",
   );
+  lines.push(formatMentionMarker(mentionTransitionKey(fingerprint, outcome)));
   return `${lines.join("\n")}\n`;
 }
 
@@ -605,6 +674,41 @@ async function findRollingIssue(ctx) {
   return null;
 }
 
+async function listIssueComments(ctx, issueNumber) {
+  const comments = [];
+  for (let page = 1; page <= 10; page += 1) {
+    const pageComments = await githubIssueApi(
+      ctx,
+      "GET",
+      `/repos/${ctx.repository}/issues/${issueNumber}/comments?per_page=100&page=${page}`,
+    );
+    if (!Array.isArray(pageComments)) {
+      throw new Error("GitHub API issue comments: expected an array");
+    }
+    comments.push(...pageComments);
+    if (pageComments.length < 100) break;
+  }
+  return comments;
+}
+
+async function ensurePendingMentionComment(ctx, issueNumber, pending) {
+  const comments = await listIssueComments(ctx, issueNumber);
+  if (hasPostedMentionComment(comments, pending.mentionKey)) {
+    console.log(
+      `owner mention for transition ${pending.mentionKey} already exists on #${issueNumber}; not reposting`,
+    );
+    return false;
+  }
+  await githubIssueApi(
+    ctx,
+    "POST",
+    `/repos/${ctx.repository}/issues/${issueNumber}/comments`,
+    { body: pending.commentBody },
+  );
+  console.log(`posted owner mention comment on #${issueNumber} for ${pending.mentionKey}`);
+  return true;
+}
+
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const { dryRun } = parseCliArgs(argv, env);
   const live = dryRun ? null : validateLiveEnv(env);
@@ -683,13 +787,35 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 
   const existing = await findRollingIssue(live);
   const previous = existing ? parseIssueMarker(existing.body ?? "") : null;
+  const existingPending = existing ? parsePendingMention(existing.body ?? "") : null;
   const decision = shouldMentionOwner({
     previous,
     fingerprint,
     typecheckOutcome,
     keywordMatches,
   });
-  const body = buildIssueBody({
+
+  // Finish any mention left pending by an earlier partial failure before
+  // writing the current state. Dedupe uses a stable marker inside the comment,
+  // so a lost response or failed body-clear cannot produce a second mention.
+  if (existing && existingPending) {
+    await ensurePendingMentionComment(live, existing.number, existingPending);
+  }
+
+  const pendingMention = decision.mention
+    ? {
+        mentionKey: mentionTransitionKey(fingerprint, typecheckOutcome),
+        commentBody: buildOwnerComment({
+          owner: live.owner,
+          fingerprint,
+          versions,
+          typecheckOutcome,
+          keywordMatches,
+          reasons: decision.reasons,
+        }),
+      }
+    : null;
+  const bodyOptions = {
     report,
     fingerprint,
     typecheckOutcome,
@@ -697,7 +823,10 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     checkedAt,
     repository: live.repository,
     workflowRunUrl: live.workflowRunUrl,
-  });
+  };
+  // Persist the pending-mention marker together with the new state before
+  // posting the comment. If the comment POST fails, the next run retries it.
+  const body = buildIssueBody({ ...bodyOptions, pendingMention });
   let issue;
   if (existing) {
     const updated = await githubIssueApi(
@@ -725,22 +854,17 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       `created rolling issue #${issue.number} (fingerprint=${fingerprint}, typecheck=${typecheckOutcome}, mention=${decision.mention})`,
     );
   }
-  if (decision.mention) {
-    const commentBody = buildOwnerComment({
-      owner: live.owner,
-      fingerprint,
-      versions,
-      typecheckOutcome,
-      keywordMatches,
-      reasons: decision.reasons,
-    });
+  if (pendingMention) {
+    await ensurePendingMentionComment(live, issue.number, pendingMention);
+    // Clear the pending marker only after the comment is confirmed present. A
+    // failure here leaves the pending marker; the next run sees the comment
+    // marker, skips reposting, and retries this clear.
     await githubIssueApi(
       live,
-      "POST",
-      `/repos/${live.repository}/issues/${issue.number}/comments`,
-      { body: commentBody },
+      "PATCH",
+      `/repos/${live.repository}/issues/${issue.number}`,
+      { body: buildIssueBody({ ...bodyOptions, pendingMention: null }) },
     );
-    console.log(`posted owner mention comment on #${issue.number} for @${live.owner}`);
   }
   return {
     dryRun: false,

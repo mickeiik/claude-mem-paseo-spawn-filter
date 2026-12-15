@@ -2,7 +2,7 @@
 
 This repository is maintained with a small deterministic upstream watcher, a
 manual live-check checklist, a release workflow, and optional copy-ready agent
-prompts in [`docs/maintenance/LLM.md`](maintenance/LLM.md). No LLM runner,
+prompts in [`docs/maintenance/LLM/README.md`](maintenance/LLM/README.md). No LLM runner,
 credentials, or automation that calls an LLM is included in the repository.
 
 ## Version matrix
@@ -88,6 +88,16 @@ sessions API paths, context inject, and memory injection. Routine release notes
 do not match. The previous issue body marker/state is compared so the same
 fingerprint and outcome do not ping the owner repeatedly.
 
+Owner mentions are made retry-safe across partial failures. The watcher writes
+a pending-mention marker into the issue body before posting the comment, and the
+comment carries a stable
+`<!-- upstream-watch-mention:<fingerprint>-<typecheck-outcome> -->` marker. If
+the comment POST fails, the next run retries from the pending marker. Before
+posting, the watcher lists the issue comments and skips the POST when that
+marker is already present, so a lost response or a failed final body-clear
+cannot duplicate the mention; the pending marker is cleared from the body only
+after the comment is confirmed present.
+
 Use `DRY_RUN=1 node scripts/upstream-watch.mjs` (or pass `--dry-run`) to print
 and validate the report, rolling issue body, and mention preview without any
 GitHub issue API reads/writes. Dry-run still fetches upstream data and still
@@ -100,8 +110,9 @@ the repository active (or private), or check the Actions tab monthly and use
 
 ## Live-check checklist (Prompt 2)
 
-Use this checklist for runtime verification. It matches Prompt 2 in
-[`docs/maintenance/LLM.md`](maintenance/LLM.md).
+Use this checklist for runtime verification. It matches
+[Prompt 2](maintenance/LLM/live-check/prompt.md), indexed in
+[`docs/maintenance/LLM/README.md`](maintenance/LLM/README.md).
 
 1. **Disposable environment only.** Create fresh temporary directories for
    `PASEO_HOME`, `OPENCODE_CONFIG_DIR`, and the test workspace; use an isolated

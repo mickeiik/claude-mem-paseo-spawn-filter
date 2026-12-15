@@ -8,12 +8,18 @@ import {
   excerpt,
   findContractKeywordMatches,
   formatMarker,
+  formatMentionMarker,
+  formatPendingMentionMarker,
+  hasPostedMentionComment,
+  mentionTransitionKey,
   normalizeRelease,
   normalizeTypecheckOutcome,
   parseCliArgs,
   parseIssueMarker,
+  parsePendingMention,
   selectLatestOpenCodeRelease,
   shouldMentionOwner,
+  stripPendingMentionMarkers,
   validateLiveEnv,
   versionsFromReport,
 } from "../scripts/upstream-watch.mjs";
@@ -254,7 +260,12 @@ describe("upstream-watch pure helpers", () => {
     assert.ok(body.includes("https://github.com/anomalyco/opencode/releases/tag/v2.5.1"));
     assert.ok(body.includes("https://github.com/thedotmack/claude-mem/releases/tag/v17.11.0"));
     assert.ok(body.includes("Pipe \\| inside notes"));
-    assert.ok(body.includes("docs/maintenance/LLM.md"));
+    assert.ok(body.includes("docs/maintenance/LLM/README.md"));
+    assert.ok(
+      body.includes(
+        "[docs/maintenance/LLM/README.md](https://github.com/OWNER/claude-mem-paseo-spawn-filter/blob/main/docs/maintenance/LLM/README.md)",
+      ),
+    );
     assert.ok(body.includes("Compatibility-contract keyword matches:"));
     assert.ok(body.includes("**Paseo** `v0.21.5`: breaking"));
     assert.ok(body.includes(">=0.21.3 <0.22.0"));
@@ -268,7 +279,7 @@ describe("upstream-watch pure helpers", () => {
     });
     assert.ok(quietBody.includes("Compatibility-contract keyword matches: none"));
     assert.ok(quietBody.includes("Latest Paseo typecheck outcome: `success`"));
-    assert.ok(quietBody.includes("(docs/maintenance/LLM.md)"));
+    assert.ok(quietBody.includes("(docs/maintenance/LLM/README.md)"));
   });
 
   test("shouldMentionOwner fires once per new state transition with a trigger", () => {
@@ -339,7 +350,153 @@ describe("upstream-watch pure helpers", () => {
     assert.ok(comment.includes("0123456789abcdef"));
     assert.ok(comment.includes("latest Paseo typecheck failed"));
     assert.ok(comment.includes("**claude-mem** v17.12.0 (`v17.12.0`): capture-contract"));
-    assert.ok(comment.includes("docs/maintenance/LLM.md"));
+    assert.ok(comment.includes("docs/maintenance/LLM/README.md"));
+    assert.ok(comment.includes("<!-- upstream-watch-mention:0123456789abcdef-failure -->"));
+  });
+
+  test("mention transition keys and markers are stable and validated", () => {
+    const key = mentionTransitionKey("0123456789abcdef", "failure");
+    assert.equal(key, "0123456789abcdef-failure");
+    assert.equal(
+      mentionTransitionKey("0123456789abcdef", "failed"),
+      key,
+      "outcome is normalized",
+    );
+    assert.equal(
+      formatMentionMarker(key),
+      "<!-- upstream-watch-mention:0123456789abcdef-failure -->",
+    );
+    assert.notEqual(mentionTransitionKey("0123456789abcdef", "success"), key);
+    assert.notEqual(mentionTransitionKey("fedcba9876543210", "failure"), key);
+    assert.throws(() => mentionTransitionKey("not-hex", "failure"), /lowercase hex/);
+    assert.throws(() => formatMentionMarker("bad-key"), /mentionKey/);
+  });
+
+  test("pending mention marker round-trips and strips cleanly", () => {
+    const report = makeReport();
+    const fingerprint = computeFingerprint(report);
+    const key = mentionTransitionKey(fingerprint, "success");
+    const commentBody = buildOwnerComment({
+      owner: "maintainer",
+      fingerprint,
+      versions: versionsFromReport(report),
+      typecheckOutcome: "success",
+      keywordMatches: [],
+      reasons: [],
+    });
+    const pending = { mentionKey: key, commentBody };
+    const body = buildIssueBody({
+      report,
+      fingerprint,
+      typecheckOutcome: "success",
+      keywordMatches: [],
+      checkedAt: "2026-12-16T00:00:00.000Z",
+      pendingMention: pending,
+    });
+    assert.ok(body.includes(formatPendingMentionMarker(key, commentBody)));
+    assert.deepEqual(parsePendingMention(body), pending);
+    assert.ok(parsePendingMention(body).commentBody.includes(formatMentionMarker(key)));
+    assert.equal((body.match(/upstream-watch-pending-mention/g) ?? []).length, 1);
+
+    const parsedIssue = parseIssueMarker(body);
+    assert.equal(parsedIssue.fingerprint, fingerprint);
+    assert.equal(parsedIssue.typecheckOutcome, "success");
+
+    const stripped = stripPendingMentionMarkers(body);
+    assert.equal(parsePendingMention(stripped), null);
+    assert.equal(parseIssueMarker(stripped)?.fingerprint, fingerprint);
+    assert.ok(stripped.includes("| Paseo |"));
+    assert.ok(!stripped.includes("upstream-watch-pending-mention"));
+    assert.equal(stripPendingMentionMarkers(stripped), stripped);
+
+    assert.equal(parsePendingMention(undefined), null);
+    assert.equal(parsePendingMention("no pending marker"), null);
+    assert.equal(parsePendingMention("<!-- upstream-watch-pending-mention:bad body=x -->"), null);
+  });
+
+  test("hasPostedMentionComment dedupes by stable marker across comment lists", () => {
+    const report = makeReport();
+    const fingerprint = computeFingerprint(report);
+    const key = mentionTransitionKey(fingerprint, "failure");
+    const commentBody = buildOwnerComment({
+      owner: "maintainer",
+      fingerprint,
+      versions: versionsFromReport(report),
+      typecheckOutcome: "failure",
+      keywordMatches: [],
+      reasons: ["latest Paseo typecheck failed"],
+    });
+    assert.equal(hasPostedMentionComment([], key), false);
+    assert.equal(
+      hasPostedMentionComment([{ body: "unrelated" }, { body: "also unrelated" }], key),
+      false,
+    );
+    assert.equal(hasPostedMentionComment([{ body: commentBody }], key), true);
+    const otherKey = mentionTransitionKey(fingerprint, "success");
+    assert.equal(hasPostedMentionComment([{ body: commentBody }], otherKey), false);
+    assert.throws(() => hasPostedMentionComment({}, key), /expected an array/);
+  });
+
+  test("pending mention lifecycle retries after partial failures without duplicates", () => {
+    const report = makeReport();
+    const fingerprint = computeFingerprint(report);
+    const outcome = "failure";
+    const key = mentionTransitionKey(fingerprint, outcome);
+    const commentBody = buildOwnerComment({
+      owner: "owner",
+      fingerprint,
+      versions: versionsFromReport(report),
+      typecheckOutcome: outcome,
+      keywordMatches: [],
+      reasons: ["latest Paseo typecheck failed"],
+    });
+    const base = {
+      report,
+      fingerprint,
+      typecheckOutcome: outcome,
+      keywordMatches: [],
+      checkedAt: "2026-12-16T00:00:00.000Z",
+    };
+    const bodyWithPending = buildIssueBody({
+      ...base,
+      pendingMention: { mentionKey: key, commentBody },
+    });
+
+    // Body update succeeded but comment POST failed: the next run recovers the
+    // exact pending comment body from the issue body and can retry it.
+    const retried = parsePendingMention(bodyWithPending);
+    assert.deepEqual(retried, { mentionKey: key, commentBody });
+
+    // If the comment already exists (lost POST response or failed final body
+    // clear), the stable comment marker prevents a duplicate mention.
+    const comments = [{ body: retried.commentBody }];
+    assert.equal(hasPostedMentionComment(comments, retried.mentionKey), true);
+    const cleared = stripPendingMentionMarkers(bodyWithPending);
+    assert.equal(parsePendingMention(cleared), null);
+
+    // After the pending marker is cleared, the state marker is current and an
+    // unchanged follow-up run must not mention the owner again.
+    assert.equal(
+      shouldMentionOwner({
+        previous: parseIssueMarker(cleared),
+        fingerprint,
+        typecheckOutcome: outcome,
+        keywordMatches: [],
+      }).mention,
+      false,
+    );
+
+    // If the body write failed before comment posting, no pending marker was
+    // persisted; the next run still sees no previous state and retries normally.
+    assert.equal(
+      shouldMentionOwner({
+        previous: null,
+        fingerprint,
+        typecheckOutcome: outcome,
+        keywordMatches: [],
+      }).mention,
+      true,
+    );
   });
 
   test("validateLiveEnv requires token/repository and resolves owner and API URL", () => {
