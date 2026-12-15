@@ -610,16 +610,20 @@ export default function contribute(server: PluginServerContext) {
     // Dedicated fallback instances are excluded: they inherit the discard
     // CLAUDE_MEM_WORKER_URL from the launch env, the shared server never
     // does, so their heartbeats must not fake shared-server coverage.
-    const live = [...heartbeats.values()].filter(
-      (beat) => beat.paseoManaged && !beat.discardEnv,
-    );
+    // paseoManaged is deliberately NOT required: a discovered external
+    // --service server carries no Paseo bridge env, so its (genuinely
+    // covering) instances report paseoManaged=false. Any non-discard
+    // instance counts, because prompt-time hot reload (verified live) is
+    // the actual guarantee: whichever server hosts the session loads the
+    // companion at its first prompt, before any capture hook runs.
+    const live = [...heartbeats.values()].filter((beat) => !beat.discardEnv);
     if (live.length === 0) return false;
-    // Every live shared-server companion instance must have loaded at or
-    // after the companion file landed. Load time (not process start):
-    // servers hot-reload plugins at prompt time, so an instance loaded
-    // after the file landed counts even in a long-running server process.
-    // Until the first post-install prompt anywhere, no instance qualifies
-    // and the wrap fallback covers gated opens.
+    // Every live companion instance must have loaded at or after the
+    // companion file landed. Load time (not process start): servers
+    // hot-reload plugins at prompt time, so an instance loaded after the
+    // file landed counts even in a long-running server process. Until the
+    // first post-install prompt anywhere, no instance qualifies and the
+    // wrap fallback covers gated opens.
     return Math.min(...live.map((beat) => beat.loadEpochMs)) >= fileMtime;
   }
 
