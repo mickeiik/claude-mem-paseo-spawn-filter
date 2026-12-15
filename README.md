@@ -128,8 +128,8 @@ servers load the companion at their next prompt (verified live). Per daemon
 machine: this workstation now; CT 123's Paseo (`dev` user) when its agents get
 enrolled in claude-mem. Rollback: `paseo plugin disable claude-mem-paseo-spawn-filter`
 (or `remove`); opens then proceed unwrapped and the leftover companion fails
-open (traffic passes through) — delete the companion file to remove it
-completely.
+open (traffic passes through; cached verdicts expire within a minute) —
+delete the companion file to remove it completely.
 
 ## Status
 

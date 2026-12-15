@@ -29,6 +29,11 @@ const CAPTURE_PATHS = new Set([
 const MEMORY_CONTEXT_OPEN = "<claude-mem-context>";
 const HELLO_INTERVAL_MS = 15_000;
 const VERDICT_TIMEOUT_MS = 2_500;
+// Verdicts expire: if the gate is disabled/removed, cached "gated" verdicts
+// must not suppress capture for the rest of a session's life. 60 s bounds
+// the stale window; loopback revalidation per active session per minute is
+// negligible.
+const VERDICT_CACHE_TTL_MS = 60_000;
 const MAX_VERDICT_CACHE = 1000;
 const PATCHED = Symbol.for("claude-mem-paseo-spawn-filter:fetch-patched");
 
@@ -62,7 +67,7 @@ export default {
 
     function cacheVerdict(sessionID, gated) {
       verdictCache.delete(sessionID);
-      verdictCache.set(sessionID, gated);
+      verdictCache.set(sessionID, { gated, expiresAt: Date.now() + VERDICT_CACHE_TTL_MS });
       while (verdictCache.size > MAX_VERDICT_CACHE) {
         const oldest = verdictCache.keys().next().value;
         if (oldest === undefined) break;
@@ -83,18 +88,23 @@ export default {
     function verdictFor(sessionID) {
       if (typeof sessionID !== "string" || !sessionID) return Promise.resolve(false);
       const cached = verdictCache.get(sessionID);
-      if (cached !== undefined) return Promise.resolve(cached);
+      if (cached) {
+        if (cached.expiresAt > Date.now()) return Promise.resolve(cached.gated);
+        verdictCache.delete(sessionID);
+      }
       const pending = verdictInflight.get(sessionID);
       if (pending) return pending;
       const request = (async () => {
         try {
           const { gated, known } = await fetchVerdict(sessionID);
-          // Unknown answers are cached too: a session id is unique and its
-          // classification does not change. Transport errors are NOT cached,
-          // so a later post can retry once the gate is back.
+          // Unknown answers are cached too (until expiry). Transport errors
+          // are NOT cached and evict any stale entry: a later post retries
+          // once the gate is back, and disabling the gate restores capture
+          // within one TTL window.
           cacheVerdict(sessionID, gated);
           return gated;
         } catch {
+          verdictCache.delete(sessionID);
           return false;
         } finally {
           verdictInflight.delete(sessionID);
