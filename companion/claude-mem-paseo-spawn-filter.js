@@ -170,6 +170,14 @@ export default {
             instanceId,
             serverStartEpochMs,
             paseoManaged: paseoManagedServer(),
+            // A companion inside a wrap-fallback dedicated server inherits
+            // CLAUDE_MEM_WORKER_URL=<discard> from the launch env; the
+            // shared server never has it. The gate uses this to avoid
+            // mistaking a dedicated instance's heartbeat for shared-server
+            // coverage.
+            discardEnv: (process?.env?.CLAUDE_MEM_WORKER_URL ?? "").startsWith(
+              "http://127.0.0.1:37999",
+            ),
             version: COMPANION_VERSION,
             pid: process?.pid ?? null,
           }),

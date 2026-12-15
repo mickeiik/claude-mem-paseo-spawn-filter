@@ -408,7 +408,7 @@ export default function contribute(server: PluginServerContext) {
   const discardState = { ready: false, hits: 0, lastError: null as string | null };
   const heartbeats = new Map<
     string,
-    { serverStartEpochMs: number; lastSeenAt: number; paseoManaged: boolean }
+    { serverStartEpochMs: number; lastSeenAt: number; paseoManaged: boolean; discardEnv: boolean }
   >();
   let discardServer: Server | null = null;
 
@@ -459,6 +459,7 @@ export default function contribute(server: PluginServerContext) {
                   serverStartEpochMs: serverStart,
                   lastSeenAt: Date.now(),
                   paseoManaged: body.paseoManaged === true,
+                  discardEnv: body.discardEnv === true,
                 });
               }
             } catch {
@@ -598,13 +599,17 @@ export default function contribute(server: PluginServerContext) {
     for (const [id, beat] of heartbeats) {
       if (now - beat.lastSeenAt > HEARTBEAT_TTL_MS) heartbeats.delete(id);
     }
-    const live = [...heartbeats.values()].filter((beat) => beat.paseoManaged);
+    // Dedicated fallback instances are excluded: they inherit the discard
+    // CLAUDE_MEM_WORKER_URL from the launch env, the shared server never
+    // does, so their heartbeats must not fake shared-server coverage.
+    const live = [...heartbeats.values()].filter(
+      (beat) => beat.paseoManaged && !beat.discardEnv,
+    );
     if (live.length === 0) return false;
-    // Every live Paseo-managed companion instance must have started at or
+    // Every live shared-server companion instance must have started at or
     // after the companion file landed. A shared server started before the
     // file existed keeps heartbeating with an older start and blocks
-    // coverage (wrap fallback) until it restarts; a fresh dedicated server
-    // alone cannot fake coverage while that older shared server is live.
+    // coverage (wrap fallback) until it restarts.
     return Math.min(...live.map((beat) => beat.serverStartEpochMs)) >= fileMtime;
   }
 
