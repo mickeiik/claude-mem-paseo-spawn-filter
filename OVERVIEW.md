@@ -1,29 +1,22 @@
-<!--
-OVERVIEW.md is required to list your plugin in the registry. Keep it beside
-paseo-plugin.json in your repository at the pinned commit and in your npm package.
-Replace this comment with useful facts before publishing.
+Stops claude-mem from recording sessions belonging to Paseo agents that were
+spawned by another agent, or that run as background helpers, regardless of
+provider. Agents the user launched stay unchanged, and sessions outside Paseo
+are not affected.
 
-This overview is for people choosing a plugin in Paseo, on the plugin page under
-its install command. README assumes a GitHub audience and includes technical
-details, installation instructions, and badges. Long, AI-generated READMEs leave
-people reading past that material to understand what the plugin does.
+This plugin is not a claude-mem integration. It does not record memory and does
+not inject memory into agents. A claude-mem client integration for the agent's
+provider must already be installed and configured on the host. Agents gated by
+this plugin receive no memory index either, because their claude-mem traffic is
+sent to a local discard address instead of the worker.
 
-Write these parts in order, including only what helps someone decide to install:
+The filter is unconditional while the plugin is enabled. It does not follow
+claude-mem subagent skip settings. Disable or remove the plugin to have spawned
+agents recorded normally again.
 
-1. Describe what your plugin is and does in plain terms first.
-2. Explain how it works only when it is not obvious.
-3. Explain setup when needed: settings, accounts, tokens, providers, tools, or
-   other plugins. Include applicable daemon version and operating system
-   requirements. Setup guidance is allowed; installation instructions are not.
-4. Explain capabilities and settings worth understanding, what each option does,
-   what the plugin reads or sends and where, permissions, and known limits.
+Tested end-to-end with OpenCode agents in Paseo. For other Paseo providers it
+should work the same way, provided the provider passes the plugin's launch wrap
+and environment into the agent process and that provider's claude-mem client
+takes the worker URL from the environment. This is not yet tested for other
+providers.
 
-Length follows complexity; a theme needs one paragraph. Choose headings only
-when they help. Use sentence case and plain factual language, with no em dashes.
-Omit installation commands, badges, changelog, contributing or license sections,
-marketing, and unsupported claims. Avoid implementation filler such as empty
-cleanup functions, theme-token field lists, or lists of absent features.
-
-To translate the overview, add a whole copy beside this file named for the
-language, such as OVERVIEW.zh-CN.md. Readers in that language see it instead.
--->
+Requires Paseo 0.21.3 or newer.

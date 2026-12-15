@@ -1,30 +1,54 @@
 # claude-mem-paseo-spawn-filter
 
 A server-only [Paseo](https://paseo.sh) plugin that stops **Paseo agents spawned by
-another agent** from being counted as independent memory sessions by
-[claude-mem](https://github.com/thedotmack/claude-mem), while keeping agents the user
-launched themselves and their interactive OpenCode sessions.
+another agent**, regardless of provider, from being counted as independent memory
+sessions by [claude-mem](https://github.com/thedotmack/claude-mem), while keeping
+agents the user launched themselves and sessions outside Paseo unchanged.
+
+This is not a claude-mem integration. The proper integrations (the Claude Code
+hooks, the OpenCode plugin) capture tool calls and inject memory from a worker;
+this plugin does neither. Its only job is to keep sessions of agent-spawned Paseo
+agents from reaching the worker at all, so gated agents receive no memory index
+either. It is unconditional by design: it does not follow
+`CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS`, which governs a different layer.
+Installing and enabling it is the opt-in; `paseo plugin disable` (or `remove`) is
+the opt-out. It assumes a claude-mem client integration for the agent's provider
+is already installed and configured on the host (the OpenCode plugin, in the
+tested setup).
 
 ## Why
 
-claude-mem captures every OpenCode session that reaches the worker (CT 124 on the
+claude-mem captures every session that reaches the worker (CT 124 on the
 home server; see `claude-mem/` in the `pve-tools` repo). In a Paseo orchestrated
 workflow that includes agents the orchestrator spawned (builders, workstreams,
 reviewers, audit agents) — organisationally subagents, but technically top-level
 Paseo sessions with their own memory records, duplicating and fragmenting what the
 launching session already captures.
 
-The OpenCode plugin cannot express this: it never sends agent provenance, and
-OpenCode sessions carry no parent link for Paseo spawns. Paseo itself knows exactly
-who spawned whom (`parentAgentId` on every lifecycle hook payload), so the gate
+A provider-side claude-mem client (for example the OpenCode plugin) cannot express
+this: it never sends agent provenance, and provider sessions carry no parent link
+for Paseo spawns. Paseo itself knows exactly
+who spawned whom (`parentAgentId` on every lifecycle hook payload), so this filter
 lives here, at the Paseo level, provider-agnostic.
 
 ## Semantics
 
 - **Drop** (not counted, no observer cost): Paseo agents with `parentAgentId != null`,
-  and `background` helper agents.
-- **Keep**: user-launched Paseo agents (roots in the UI) and interactive OpenCode
-  sessions outside Paseo.
+  and `background` helper agents, regardless of provider.
+- **Keep**: user-launched Paseo agents (roots in the UI), for any provider, and
+  sessions outside Paseo (interactive OpenCode sessions, for example).
+- **Not an integration**: it captures nothing and injects nothing. Gated agents
+  also receive no memory index, because their claude-mem traffic goes to the
+  discard listener instead of the worker.
+- **Unconditional**: it does not follow `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` or
+  `CLAUDE_MEM_SKIP_AGENT_TYPES`, which govern native subagent observations at a
+  different layer. Installing and enabling the plugin is the opt-in;
+  `paseo plugin disable` (or `remove`) is the opt-out.
+- **Providers**: tested end-to-end with OpenCode agents in Paseo. For other
+  Paseo providers it should work the same way, provided the provider passes the
+  plugin's launch wrap and environment into the agent process and that provider's
+  claude-mem client takes the worker URL from the environment; this is not yet
+  tested for other providers.
 - OpenCode-internal Task children (`explore`/`general` inside a session) are *not*
   this plugin's concern; the CT 124 filter (`pve-tools`, `claude-mem-filter`) drops
   those centrally for interactive sessions.
@@ -36,7 +60,7 @@ change and treats the agent as a root from its next session open onward.
 
 **Important limitation:** `paseo agent detach` does not reopen an already-running
 provider session. A detached agent that was opened while linked to its parent is
-still running on its dedicated wrapped OpenCode server with
+still running on the dedicated wrapped session it opened with, its
 `CLAUDE_MEM_WORKER_URL` pointing at the discard listener, so claude-mem keeps
 ignoring its turns until that session is reopened. The plugin never forces a
 reload, and earlier discarded turns are not retroactively recorded.
@@ -46,7 +70,7 @@ session, reload it once after detaching:
 
 ```bash
 paseo agent detach <agent-id>
-paseo agent reload <agent-id>   # restarts the provider session without the gate wrap
+paseo agent reload <agent-id>   # restarts the provider session without the filter wrap
 ```
 
 Prefer reloading while the agent is idle: `reload` interrupts a running turn. After
@@ -63,10 +87,11 @@ dropped even after detach, because their `background` flag is fixed at creation.
    request's current `labels` as the authoritative parent link (with registry and
    bounded snapshot fallbacks). For spawned/background agents, return a launch
    **wrap** (transparent exec script) plus `env.CLAUDE_MEM_WORKER_URL` pointing at
-   a discard listener the plugin runs on loopback. OpenCode gives wrapped sessions
-   a dedicated server, so the claude-mem plugin inside spawned agents posts to
-   nowhere: not counted, and not memory-fed either. Roots open unwrapped on the
-   shared server, unchanged.
+   a discard listener the plugin runs on loopback. A supporting provider starts
+   the wrapped session separately (verified with OpenCode, which gives it a
+   dedicated server carrying the hook env), so the claude-mem client inside
+   spawned agents posts to nowhere: not counted, and not memory-fed either.
+   Roots open unwrapped, unchanged.
 3. Fail-open everywhere: unknown classification → unchanged request (counts
    normally). Rollout is log-only first, then enabled, per HANDOFF.md.
 
@@ -125,3 +150,11 @@ for the evidence list). Phase 2 implemented and verified live on the workstation
   its Paseo is 0.18.2 (plugin manifest requires >= 0.21.3) and `dev` is not yet
   enrolled in claude-mem. The CT 124 sidecar filter is unchanged and still
   covers OpenCode-internal Task children as a safety net.
+- Rename and docs: renamed from `claude-mem-paseo-gate` to
+  `claude-mem-paseo-spawn-filter` before any publication; registry data was
+  carried over (677 agents loaded at startup), the plugin was reinstalled, and a
+  spawned test agent re-verified the gating (wrap+env, discard hits including
+  observations, no CT 124 row) before being archived. README and OVERVIEW.md now
+  state explicitly that this is not a claude-mem integration, that it is
+  unconditional (it does not follow the subagent skip settings), and that it is
+  provider-agnostic with OpenCode as the only end-to-end tested provider.
