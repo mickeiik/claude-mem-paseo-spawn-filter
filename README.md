@@ -75,6 +75,14 @@ for the evidence list). Phase 2 implemented and verified live on the workstation
   `labels["paseo.parent-agent-id"]` (no top-level `parentAgentId`). Note that
   `agent.open.before` requests also carry `labels` with the parent label for
   spawns; absent parent label is treated as root (fail-open, counted normally).
+- Detach: `agent.open.before`'s current `labels` are authoritative, so a cleared
+  parent label wins over a stale registry entry; the registry is also kept fresh
+  from open/turn hooks and an `agent_update` subscription (logs
+  `agent.detached`). Verified live: a spawned test child was detached, logged
+  `agent.detached`, `paseo agent reload` classified it `root`/`keep`/`unchanged`,
+  and its next turn recorded normally in CT 124. Paseo detach does not reopen an
+  already-running wrapped session, so its existing server keeps the discard env
+  until the session is reopened/reloaded; the plugin does not force a reload.
 - Log-only: a spawned test child logged
   `classification:"spawned", decision:"would-gate", action:"log-only"`; a
   CLI-launched root logged `classification:"root", decision:"keep",

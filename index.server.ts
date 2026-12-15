@@ -508,13 +508,80 @@ export default function contribute(server: PluginServerContext) {
     }
   }
 
+  // --- Live agent updates (keeps registry fresh on detach / label changes) -------
+  let updatesStarted = false;
+
+  function applyAgentUpdate(message: any) {
+    try {
+      if (message?.type !== "agent_update" || !message.payload) return;
+      const payload = message.payload;
+      if (payload.kind !== "upsert" || !payload.agent) return;
+      const agent = payload.agent;
+      if (!agent || typeof agent.id !== "string") return;
+      const parentAgentId = normalizeId(agent.parentAgentId) ?? parentFromLabels(agent.labels);
+      const background = agent.background === true;
+      const previous = registry.get(agent.id);
+      const changed = registry.recordEvent(agent.id, parentAgentId, background);
+      if (!changed) return;
+      if (previous && previous.parentAgentId !== null && parentAgentId === null) {
+        log("agent.detached", {
+          agentId: agent.id,
+          previousParentAgentId: previous.parentAgentId,
+          background,
+        });
+      }
+      registry.persist();
+    } catch (error) {
+      log("updates.apply_error", { error: errorText(error) });
+    }
+  }
+
+  function ensureAgentUpdates(paseo: any) {
+    if (updatesStarted || typeof paseo?.agents?.list !== "function") return;
+    updatesStarted = true;
+    void Promise.resolve()
+      .then(() =>
+        paseo.agents.list({
+          filter: { includeBackground: true },
+          page: { limit: 1 },
+          subscribe: {},
+        }),
+      )
+      .then((result: any) => {
+        const subscription = result?.subscription;
+        if (!subscription || typeof subscription.subscribe !== "function") {
+          log("updates.unavailable", { reason: "no subscription" });
+          return;
+        }
+        subscription.subscribe({
+          snapshot: () => {},
+          update: (message: any) => applyAgentUpdate(message),
+          error: (error: any) => log("updates.error", { error: errorText(error) }),
+        });
+      })
+      .catch((error: any) => {
+        log("updates.failed", { error: errorText(error) });
+      });
+  }
+
   // --- Hook logic ----------------------------------------------------------------
   function recordAgent(agent: any) {
     try {
       if (!agent || typeof agent.id !== "string") return;
       const parentAgentId = normalizeId(agent.parentAgentId) ?? parentFromLabels(agent.labels);
-      const changed = registry.recordEvent(agent.id, parentAgentId, agent.background === true);
-      if (changed) registry.persist();
+      const background = agent.background === true;
+      const previous = registry.get(agent.id);
+      const changed = registry.recordEvent(agent.id, parentAgentId, background);
+      if (changed) {
+        if (previous && previous.parentAgentId !== null && parentAgentId === null) {
+          log("agent.detached", {
+            agentId: agent.id,
+            previousParentAgentId: previous.parentAgentId,
+            background,
+          });
+        }
+        registry.persist();
+      }
     } catch (error) {
       log("registry.record_failed", { error: errorText(error) });
     }
@@ -522,29 +589,52 @@ export default function contribute(server: PluginServerContext) {
 
   async function classifyOpen(request: any, paseo: any) {
     const agentId = typeof request?.agentId === "string" ? request.agentId : "";
+    const labelsUsable = usableLabels(request?.labels);
     const labelParent = parentFromLabels(request?.labels);
     const labelBackground = request?.background === true;
     const entry = agentId ? registry.get(agentId) : undefined;
 
-    let parentAgentId: string | null = labelParent;
-    let background = labelBackground;
+    let parentAgentId: string | null = null;
+    let background = false;
     const source: string[] = [];
-    let known = labelParent !== null || labelBackground;
-    if (labelParent !== null) source.push("labels");
-    if (labelBackground) source.push("labels.background");
-    if (entry) source.push("registry");
-
+    let known = false;
     let snapshotUsed = false;
     let snapshotState: SnapshotState | null = null;
     let inferredRootFromLabels = false;
+    let registryUpdated = false;
 
-    if (!known && entry) {
+    if (labelsUsable) {
+      // Paseo 0.21.3 sends the agent's current labels here; a cleared parent
+      // label (detach) means the agent is now independent even if the stored
+      // registry still remembers its old parent.
+      parentAgentId = labelParent;
+      background = labelBackground || entry?.background === true;
+      known = true;
+      inferredRootFromLabels = labelParent === null;
+      source.push(labelParent !== null ? "labels" : "labels.absent-parent");
+      if (labelBackground) source.push("labels.background");
+      if (entry && entry.background === true && !labelBackground) source.push("registry.background");
+      if (agentId) {
+        const previousParentAgentId = entry?.parentAgentId ?? null;
+        registryUpdated = registry.recordEvent(agentId, parentAgentId, background);
+        if (registryUpdated) {
+          if (previousParentAgentId !== null && parentAgentId === null) {
+            log("agent.detached", {
+              agentId,
+              previousParentAgentId,
+              background,
+              source: "open.before",
+            });
+          }
+          registry.persist();
+        }
+      }
+    } else if (entry) {
       parentAgentId = entry.parentAgentId;
       background = entry.background;
       known = true;
-    }
-
-    if (!known && agentId) {
+      source.push("registry");
+    } else if (agentId) {
       snapshotUsed = true;
       const snap = await lookupSnapshot(paseo, agentId);
       snapshotState = snap.state;
@@ -553,22 +643,16 @@ export default function contribute(server: PluginServerContext) {
         background = snap.info.background;
         known = true;
         source.push("snapshot");
+        if (agentId) {
+          registryUpdated = registry.recordEvent(agentId, parentAgentId, background);
+          if (registryUpdated) registry.persist();
+        }
       } else {
         source.push(`snapshot.${snap.state}`);
       }
     }
 
     if (entry?.background === true) background = true;
-
-    if (!known && usableLabels(request?.labels)) {
-      // Paseo 0.21.3 always sends the agent's labels here; a missing parent
-      // label means the agent has no parent (root), not an unknown state.
-      parentAgentId = null;
-      background = background === true;
-      known = true;
-      inferredRootFromLabels = true;
-      source.push("labels.absent-parent");
-    }
 
     parentAgentId = normalizeId(parentAgentId);
     background = background === true;
@@ -591,6 +675,7 @@ export default function contribute(server: PluginServerContext) {
       registryEntry: entry
         ? { parentAgentId: entry.parentAgentId, background: entry.background, source: entry.source }
         : null,
+      registryUpdated,
       snapshotUsed,
       snapshotState,
       inferredRootFromLabels,
@@ -646,7 +731,7 @@ export default function contribute(server: PluginServerContext) {
     };
   }
 
-  server.addHook("agent.create.after", async ({ agent }) => {
+  server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
     try {
       log("create.after", {
         id: agent.id,
@@ -661,11 +746,13 @@ export default function contribute(server: PluginServerContext) {
     } catch (error) {
       log("create.after.error", { error: errorText(error) });
     }
+    ensureAgentUpdates(paseo);
     void ensureSeeded();
   });
 
   server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     try {
+      ensureAgentUpdates(paseo);
       void ensureSeeded();
       log("open.before", {
         agentId: request.agentId,
@@ -686,13 +773,14 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.addHook("agent.turn.before", async ({ agent, turnId }) => {
+  server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
     try {
       log("turn.before", { id: agent.id, parentAgentId: agent.parentAgentId, turnId });
       recordAgent(agent);
     } catch (error) {
       log("turn.before.error", { error: errorText(error) });
     }
+    ensureAgentUpdates(paseo);
     void ensureSeeded();
   });
 
