@@ -93,6 +93,7 @@ function wrapCtx(ctx) {
 function startHeartbeat() {
   const instanceId = `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2)}`;
   const serverStartEpochMs = Date.now() - Math.round((process.uptime?.() ?? 0) * 1000);
+  const loadEpochMs = Date.now();
   const paseoManaged = /paseo-[0-9a-f]+\.mjs/.test(process.env.OPENCODE_CONFIG_CONTENT ?? "");
   const discardEnv = (process.env.CLAUDE_MEM_WORKER_URL ?? "").startsWith("http://127.0.0.1:37999");
   const send = async () => {
@@ -100,7 +101,7 @@ function startHeartbeat() {
       await fetch(`${GATE_BASE}/gate/hello`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ instanceId, serverStartEpochMs, paseoManaged, discardEnv, version: 1, pid: process.pid }),
+        body: JSON.stringify({ instanceId, serverStartEpochMs, loadEpochMs, paseoManaged, discardEnv, version: 1, pid: process.pid }),
         signal: AbortSignal.timeout(2000),
       });
     } catch {}

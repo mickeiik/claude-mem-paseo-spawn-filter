@@ -28,9 +28,10 @@ import { pathToFileURL } from "node:url";
 // into the OpenCode plugins dir on load) suppresses capture in-process on
 // the shared server — verdicts by session id from the loopback listener,
 // backed by the agentId -> sessionId mapping learned from snapshots. While
-// coverage is unproven (companion just installed, shared server not yet
-// restarted), the wrap+env fallback above remains in force and the user is
-// notified once to restart Paseo. Non-opencode providers keep wrap+env.
+// coverage is unproven (companion just installed, no prompt has hot-loaded
+// it yet), the wrap+env fallback above remains in force. No restart is
+// required: servers reload plugins at prompt time (verified live).
+// Non-opencode providers keep wrap+env.
 //
 // Verified live on Paseo 0.21.3 (2026-12-15 spike + phase 2):
 // - agent.create.after / agent.turn.* payloads carry agent.parentAgentId
@@ -57,7 +58,6 @@ const GATE_MODE: "log-only" | "enabled" = "enabled";
 const COMPANION_FILENAME = "claude-mem-paseo-spawn-filter.js";
 const VERDICT_WAIT_MS = 1_500;
 const HEARTBEAT_TTL_MS = 45_000;
-const NOTIFY_THROTTLE_MS = 3_600_000;
 
 const SNAPSHOT_TIMEOUT_MS = 500;
 const SNAPSHOT_HIT_TTL_MS = 60_000;
@@ -408,7 +408,13 @@ export default function contribute(server: PluginServerContext) {
   const discardState = { ready: false, hits: 0, lastError: null as string | null };
   const heartbeats = new Map<
     string,
-    { serverStartEpochMs: number; lastSeenAt: number; paseoManaged: boolean; discardEnv: boolean }
+    {
+      serverStartEpochMs: number;
+      loadEpochMs: number;
+      lastSeenAt: number;
+      paseoManaged: boolean;
+      discardEnv: boolean;
+    }
   >();
   let discardServer: Server | null = null;
 
@@ -456,6 +462,10 @@ export default function contribute(server: PluginServerContext) {
               if (instanceId && typeof serverStart === "number" && Number.isFinite(serverStart)) {
                 heartbeats.set(instanceId, {
                   serverStartEpochMs: serverStart,
+                  loadEpochMs:
+                    typeof body.loadEpochMs === "number" && Number.isFinite(body.loadEpochMs)
+                      ? body.loadEpochMs
+                      : serverStart,
                   lastSeenAt: Date.now(),
                   paseoManaged: body.paseoManaged === true,
                   discardEnv: body.discardEnv === true,
@@ -605,28 +615,18 @@ export default function contribute(server: PluginServerContext) {
       (beat) => beat.paseoManaged && !beat.discardEnv,
     );
     if (live.length === 0) return false;
-    // Every live shared-server companion instance must have started at or
-    // after the companion file landed. A shared server started before the
-    // file existed keeps heartbeating with an older start and blocks
-    // coverage (wrap fallback) until it restarts.
-    return Math.min(...live.map((beat) => beat.serverStartEpochMs)) >= fileMtime;
+    // Every live shared-server companion instance must have loaded at or
+    // after the companion file landed. Load time (not process start):
+    // servers hot-reload plugins at prompt time, so an instance loaded
+    // after the file landed counts even in a long-running server process.
+    // Until the first post-install prompt anywhere, no instance qualifies
+    // and the wrap fallback covers gated opens.
+    return Math.min(...live.map((beat) => beat.loadEpochMs)) >= fileMtime;
   }
 
-  let lastCompanionNotifyAt = 0;
-
-  function maybeNotifyCompanionRestart() {
-    const now = Date.now();
-    if (now - lastCompanionNotifyAt < NOTIFY_THROTTLE_MS) return;
-    lastCompanionNotifyAt = now;
-    void server.notifications
-      ?.send({
-        title: "Restart Paseo once to activate companion filtering",
-        body: "claude-mem Paseo spawn filter installed its OpenCode companion. Restart Paseo once so the shared OpenCode server loads it; until then gated agents use dedicated fallback servers.",
-        key: "companion-restart",
-      })
-      .then((result) => log("companion.notify", { status: result?.status ?? "unknown" }))
-      .catch((error) => log("companion.notify_failed", { error: errorText(error) }));
-  }
+  // No restart notification: OpenCode servers hot-reload plugins at prompt
+  // time (verified live), so coverage arrives by itself at the next prompt
+  // and the wrap fallback covers the interval. Nothing to ask the user.
 
   // Provider launchWrap capability (docs: a wrap for a provider without it
   // fails the open). Feature-detected and cached; unknown means keep the
@@ -1022,14 +1022,12 @@ export default function contribute(server: PluginServerContext) {
 
     // Phase 3: OpenCode sessions on a companion-covered shared server need
     // no wrap (the companion suppresses capture in-process). While coverage
-    // is unproven — companion just installed, shared server not yet
-    // restarted — keep the wrap+env fallback and tell the user once.
+    // is unproven — companion just installed and no prompt has hot-loaded
+    // it yet — keep the wrap+env fallback. No restart is ever required:
+    // servers reload plugins at prompt time (verified live).
     if (request?.provider === "opencode" && companionCovered()) {
       log("open.classify", { ...base, action: "companion-covered" });
       return request;
-    }
-    if (request?.provider === "opencode") {
-      maybeNotifyCompanionRestart();
     }
 
     if (

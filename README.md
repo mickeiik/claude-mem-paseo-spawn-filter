@@ -181,12 +181,14 @@ Phase 2 implemented and verified live on the workstation
   `NO_MEMORY_BLOCK`, blanked search results, and zero worker capture or
   inject hits; root session passed through fully. Gate-side swap/restore
   logic is not implemented for this variant yet.
-- Restart findings (live, 2026-12-15): a running OpenCode 2.5.1 server does
-  not hot-load a newly added plugin file, nor a replaced plugin file
-  (copy/touch/new-session probes stayed silent; fresh processes load
-  normally). `paseo daemon restart` likewise does not restart a discovered
-  external `--service` server (pid unchanged; post-restart spawned agent
-  still used wrap fallback). The reliable one-time activation is restarting
-  the OpenCode server that hosts unwrapped sessions (`opencode service
-  restart` for a discovered service; daemon restart when Paseo owns its
-  servers). Until then the wrap fallback keeps semantics intact.
+- Restart findings (live, 2026-12-15): plugin loading is lazy per prompt.
+  A running OpenCode 2.5.1 server does not load a newly added or replaced
+  plugin file at session creation, but the **next prompt** hot-reloads it:
+  both swapping the wrapper over an installed `claude-mem.js` and adding a
+  brand-new companion file took effect at the following prompt in the same
+  session and in new locations, with no server restart. `paseo daemon
+  restart` does not restart a discovered external `--service` server (pid
+  unchanged; post-restart spawned agent still used wrap fallback), but no
+  restart of anything is required with prompt-time loading: coverage keys
+  on heartbeat *load* time, and the wrap fallback covers gated opens until
+  the first post-install prompt lands.

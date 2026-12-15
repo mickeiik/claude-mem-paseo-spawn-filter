@@ -179,6 +179,10 @@ export default {
     const instanceId = `${Date.now()}-${process?.pid ?? 0}-${Math.random().toString(36).slice(2)}`;
     const uptimeMs = Math.round((process?.uptime?.() ?? 0) * 1000);
     const serverStartEpochMs = Date.now() - uptimeMs;
+    // When this plugin instance loaded. Hot reload at prompt time re-runs
+    // setup in an old server process, so coverage must key on load time,
+    // not process start.
+    const loadEpochMs = Date.now();
     async function sendHello() {
       try {
         await originalFetch(`${gateBase()}/gate/hello`, {
@@ -187,6 +191,7 @@ export default {
           body: JSON.stringify({
             instanceId,
             serverStartEpochMs,
+            loadEpochMs,
             paseoManaged: paseoManagedServer(),
             // A companion inside a wrap-fallback dedicated server inherits
             // CLAUDE_MEM_WORKER_URL=<discard> from the launch env; the
