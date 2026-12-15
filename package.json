@@ -7,13 +7,11 @@
     "OVERVIEW.md",
     "OVERVIEW.*.md",
     "index.server.ts",
-    "index.server.tsx",
-    "server/",
     "wrapper.sh",
     "companion/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && node --check companion/claude-mem-paseo-spawn-filter.js"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.21.3",

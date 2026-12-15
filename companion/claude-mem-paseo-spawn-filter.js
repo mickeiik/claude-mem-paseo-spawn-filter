@@ -20,7 +20,12 @@
 // server exists and when it started. Coverage (shared server loaded the
 // companion after the companion file was installed) is decided gate-side.
 
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
 const COMPANION_VERSION = 1;
+const PLUGIN_ID = "claude-mem-paseo-spawn-filter";
 const DEFAULT_GATE_BASE = "http://127.0.0.1:37999";
 const CAPTURE_PATHS = new Set([
   "/api/sessions/init",
@@ -38,6 +43,10 @@ const VERDICT_TIMEOUT_MS = 2_500;
 // the stale window; loopback revalidation per active session per minute is
 // negligible.
 const VERDICT_CACHE_TTL_MS = 60_000;
+// Unknown answers (gate has no mapping yet) revalidate quickly so a
+// mapping learned moments later takes effect instead of leaking a turn.
+const UNKNOWN_VERDICT_TTL_MS = 5_000;
+const FLUSH_DEADLINE_MS = 3_000;
 // Suppressed-post buffer bounds (per agent key): detach-soon flows only
 // ever hold a turn or two; these caps are just runaway protection.
 const BUFFER_MAX_POSTS = 500;
@@ -50,6 +59,24 @@ function gateBase() {
   const fromEnv = typeof process !== "undefined" ? process?.env?.CLAUDE_MEM_PASEO_GATE_URL : undefined;
   const base = (typeof fromEnv === "string" && fromEnv.trim()) || DEFAULT_GATE_BASE;
   return base.replace(/\/+$/, "");
+}
+
+// The gate writes a per-host token (plugin data dir, 0600, same user) and
+// requires it on /gate/* routes. Missing/unreadable token degrades to
+// unauthenticated calls, which the gate rejects -> fail-open passthrough.
+function readGateToken() {
+  try {
+    const home = process?.env?.PASEO_HOME || join(homedir(), ".paseo");
+    const token = readFileSync(join(home, "plugin-data", PLUGIN_ID, "gate-token"), "utf8").trim();
+    return /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null;
+  } catch {
+    return null;
+  }
+}
+
+function gateHeaders() {
+  const token = readGateToken();
+  return token ? { "x-gate-token": token } : undefined;
 }
 
 function abortAfter(ms) {
@@ -79,9 +106,14 @@ export default {
     const originalFetch = globalThis.fetch;
     if (typeof originalFetch !== "function") return async () => {};
 
-    function cacheVerdict(sessionID, gated, agentId = null) {
+    function cacheVerdict(sessionID, gated, agentId = null, known = true) {
       verdictCache.delete(sessionID);
-      verdictCache.set(sessionID, { gated, expiresAt: Date.now() + VERDICT_CACHE_TTL_MS, agentId });
+      verdictCache.set(sessionID, {
+        gated,
+        known,
+        expiresAt: Date.now() + (known ? VERDICT_CACHE_TTL_MS : UNKNOWN_VERDICT_TTL_MS),
+        agentId,
+      });
       while (verdictCache.size > MAX_VERDICT_CACHE) {
         const oldest = verdictCache.keys().next().value;
         if (oldest === undefined) break;
@@ -111,14 +143,15 @@ export default {
     async function flushBuffer(key) {
       const entry = suppressedBuffers.get(key);
       if (!entry || entry.posts.length === 0) return;
-      while (entry.posts.length > 0) {
+      const startedAt = Date.now();
+      while (entry.posts.length > 0 && Date.now() - startedAt < FLUSH_DEADLINE_MS) {
         const post = entry.posts[0];
         try {
           const response = await originalFetch(post.url, {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: post.body,
-            signal: abortAfter(5_000),
+            signal: abortAfter(2_000),
           });
           if (!response?.ok) break;
         } catch {
@@ -133,7 +166,7 @@ export default {
     async function fetchVerdict(sessionID) {
       const response = await originalFetch(
         `${gateBase()}/gate/verdict?sessionId=${encodeURIComponent(sessionID)}`,
-        { signal: abortAfter(VERDICT_TIMEOUT_MS) },
+        { headers: gateHeaders(), signal: abortAfter(VERDICT_TIMEOUT_MS) },
       );
       if (!response?.ok) throw new Error(`verdict http ${response?.status}`);
       const data = await response.json();
@@ -147,15 +180,18 @@ export default {
     async function verdictState(sessionID, forceRefresh = false) {
       const unknown = { gated: false, known: false, agentId: null };
       if (typeof sessionID !== "string" || !sessionID) return unknown;
+      // Join an in-flight refresh (e.g. from the prompt hook) instead of
+      // answering from a stale cache entry: the pending result is fresher
+      // and includes any buffer flush.
+      const pending = verdictInflight.get(sessionID);
+      if (pending) return pending;
       const cached = verdictCache.get(sessionID);
       if (cached && !forceRefresh) {
         if (cached.expiresAt > Date.now()) {
-          return { gated: cached.gated, known: true, agentId: cached.agentId ?? null };
+          return { gated: cached.gated, known: cached.known === true, agentId: cached.agentId ?? null };
         }
         verdictCache.delete(sessionID);
       }
-      const pending = verdictInflight.get(sessionID);
-      if (pending) return pending;
       const request = (async () => {
         try {
           const { gated, known, agentId } = await fetchVerdict(sessionID);
@@ -164,11 +200,12 @@ export default {
           // row exists before this turn's own posts. Transport errors and
           // unknown answers never flush.
           if (known && !gated && agentId) await flushBuffer(agentId);
-          // Unknown answers are cached too (until expiry). Transport errors
-          // are NOT cached and evict any stale entry: a later post retries
-          // once the gate is back, and disabling the gate restores capture
-          // within one TTL window.
-          cacheVerdict(sessionID, gated, agentId);
+          // Unknown answers are cached only briefly (mapping may land
+          // moments later); known answers use the full TTL. Transport
+          // errors are NOT cached and evict any stale entry: a later post
+          // retries once the gate is back, and disabling the gate
+          // restores capture within one TTL window.
+          cacheVerdict(sessionID, gated, agentId, known);
           return { gated, known, agentId };
         } catch {
           verdictCache.delete(sessionID);
@@ -253,18 +290,24 @@ export default {
     // Heartbeat: tell the gate this server instance loaded the companion,
     // and when the server process started. The gate uses the live set of
     // heartbeats to decide whether the shared server is companion-covered.
-    const instanceId = `${Date.now()}-${process?.pid ?? 0}-${Math.random().toString(36).slice(2)}`;
-    const uptimeMs = Math.round((process?.uptime?.() ?? 0) * 1000);
-    const serverStartEpochMs = Date.now() - uptimeMs;
-    // When this plugin instance loaded. Hot reload at prompt time re-runs
-    // setup in an old server process, so coverage must key on load time,
-    // not process start.
-    const loadEpochMs = Date.now();
-    async function sendHello() {
+    // One heartbeat owner per process: a second setup without dispose of
+    // the first (host-dependent) must not spawn a duplicate timer with a
+    // stale load time. The first setup's cleanup remains authoritative.
+    const HEARTBEAT_STATE = Symbol.for("claude-mem-paseo-spawn-filter:heartbeat");
+    let stopHeartbeat = () => {};
+    if (!globalThis[HEARTBEAT_STATE]) {
+      const instanceId = `${Date.now()}-${process?.pid ?? 0}-${Math.random().toString(36).slice(2)}`;
+      const uptimeMs = Math.round((process?.uptime?.() ?? 0) * 1000);
+      const serverStartEpochMs = Date.now() - uptimeMs;
+      // When this plugin instance loaded. Hot reload at prompt time re-runs
+      // setup in an old server process, so coverage must key on load time,
+      // not process start.
+      const loadEpochMs = Date.now();
+      async function sendHello() {
       try {
         await originalFetch(`${gateBase()}/gate/hello`, {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", ...(gateHeaders() ?? {}) },
           body: JSON.stringify({
             instanceId,
             serverStartEpochMs,
@@ -275,9 +318,7 @@ export default {
             // shared server never has it. The gate uses this to avoid
             // mistaking a dedicated instance's heartbeat for shared-server
             // coverage.
-            discardEnv: (process?.env?.CLAUDE_MEM_WORKER_URL ?? "").startsWith(
-              "http://127.0.0.1:37999",
-            ),
+            discardEnv: (process?.env?.CLAUDE_MEM_WORKER_URL ?? "").startsWith(gateBase()),
             version: COMPANION_VERSION,
             pid: process?.pid ?? null,
           }),
@@ -287,9 +328,16 @@ export default {
         // Gate down: stay silent, fail open.
       }
     }
-    void sendHello();
-    const helloTimer = setInterval(() => void sendHello(), HELLO_INTERVAL_MS);
-    helloTimer.unref?.();
+      void sendHello();
+      const helloTimer = setInterval(() => void sendHello(), HELLO_INTERVAL_MS);
+      helloTimer.unref?.();
+      const heartbeatState = { timer: helloTimer };
+      globalThis[HEARTBEAT_STATE] = heartbeatState;
+      stopHeartbeat = () => {
+        clearInterval(helloTimer);
+        if (globalThis[HEARTBEAT_STATE] === heartbeatState) delete globalThis[HEARTBEAT_STATE];
+      };
+    }
 
     const registrations = [];
     const register = async (registerHook) => {
@@ -350,7 +398,7 @@ export default {
       await register(() =>
         sessionHook("context", async (event) => {
           if (!event?.sessionID || !Array.isArray(event.system)) return;
-          if (!(await verdictFor(event.sessionID, true))) return;
+          if (!(await verdictFor(event.sessionID))) return;
           for (let i = event.system.length - 1; i >= 0; i -= 1) {
             if (isMemoryPart(event.system[i])) event.system.splice(i, 1);
           }
@@ -381,7 +429,7 @@ export default {
     }
 
     return async () => {
-      clearInterval(helloTimer);
+      stopHeartbeat();
       await Promise.allSettled(registrations.map((r) => r.dispose?.()));
       if (globalThis.fetch === patchedFetch && globalThis[PATCHED] === originalFetch) {
         globalThis.fetch = originalFetch;

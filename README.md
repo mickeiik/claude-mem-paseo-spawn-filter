@@ -69,12 +69,16 @@ lives here, at the Paseo level, provider-agnostic.
 Detaching clears the agent's `paseo.parent-agent-id` label; the plugin notices the
 change and treats the agent as a root from its next session open onward.
 
-**Important limitation:** `paseo agent detach` does not reopen an already-running
-provider session. A detached agent that was opened while linked to its parent is
-still running on the dedicated wrapped session it opened with, its
+**Companion-covered sessions:** no reload is needed for capture to resume.
+The next prompt force-revalidates the verdict (now root), captures live, and
+flushes the first turn's buffered posts to the worker in order.
+
+**Wrapped sessions:** `paseo agent detach` does not reopen an already-running
+provider session. A detached agent that was opened while linked via the wrap
+fallback is still running on its dedicated wrapped session, its
 `CLAUDE_MEM_WORKER_URL` pointing at the discard listener, so claude-mem keeps
 ignoring its turns until that session is reopened. The plugin never forces a
-reload, and earlier discarded turns are not retroactively recorded.
+reload, and discarded turns on that path are not retroactively recorded.
 
 If you detach an agent and want claude-mem to capture it like a user-launched root
 session, reload it once after detaching:
@@ -88,7 +92,7 @@ Prefer reloading while the agent is idle: `reload` interrupts a running turn. Af
 the reload, subsequent turns are captured normally. Background helper agents remain
 dropped even after detach, because their `background` flag is fixed at creation.
 
-## How (phase 2 design, spike-verified plumbing)
+## How
 
 1. The plugin maintains a registry `agentId → {parentAgentId, background}` from
    lifecycle hooks and `agent_update` events, seeded at first hook via the internal
