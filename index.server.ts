@@ -57,6 +57,8 @@ const GATE_MODE: "log-only" | "enabled" = "enabled";
 const COMPANION_FILENAME = "claude-mem-paseo-spawn-filter.js";
 const VERDICT_WAIT_MS = 1_500;
 const HEARTBEAT_TTL_MS = 45_000;
+const REFRESH_TIMEOUT_MS = 5_000;
+const REFRESH_POLL_MS = 2_000;
 
 const SNAPSHOT_TIMEOUT_MS = 500;
 const SNAPSHOT_HIT_TTL_MS = 60_000;
@@ -608,13 +610,17 @@ export default function contribute(server: PluginServerContext) {
     log("companion.installed", { path: dest, bytes: content.length });
   }
 
-  function companionCovered(): boolean {
-    let fileMtime: number;
+  function companionFileMtime(): number | null {
     try {
-      fileMtime = statSync(companionDestPath()).mtimeMs;
+      return statSync(companionDestPath()).mtimeMs;
     } catch {
-      return false;
+      return null;
     }
+  }
+
+  function companionCovered(): boolean {
+    const fileMtime = companionFileMtime();
+    if (fileMtime === null) return false;
     const now = Date.now();
     for (const [id, beat] of heartbeats) {
       if (now - beat.lastSeenAt > HEARTBEAT_TTL_MS) heartbeats.delete(id);
@@ -630,18 +636,67 @@ export default function contribute(server: PluginServerContext) {
     // companion at its first prompt, before any capture hook runs.
     const live = [...heartbeats.values()].filter((beat) => !beat.discardEnv);
     if (live.length === 0) return false;
-    // Every live companion instance must have loaded at or after the
-    // companion file landed. Load time (not process start): servers
+    // At least one live companion instance must have loaded at or after
+    // the companion file landed. Load time (not process start): servers
     // hot-reload plugins at prompt time, so an instance loaded after the
-    // file landed counts even in a long-running server process. Until the
-    // first post-install prompt anywhere, no instance qualifies and the
-    // wrap fallback covers gated opens.
-    return Math.min(...live.map((beat) => beat.loadEpochMs)) >= fileMtime;
+    // file landed counts even in a long-running server process. Existence
+    // (not all-live) is the right bar: one post-mtime load proves the
+    // mechanism works in this server, and every other location loads the
+    // companion at its own first prompt before any capture hook runs.
+    // A stale instance in an idle location must not block coverage.
+    return live.some((beat) => beat.loadEpochMs >= fileMtime);
   }
 
-  // No restart notification: OpenCode servers hot-reload plugins at prompt
-  // time (verified live), so coverage arrives by itself at the next prompt
-  // and the wrap fallback covers the interval. Nothing to ask the user.
+  // Refresh-assisted bootstrap: with coverage unproven, a gated OpenCode
+  // open first triggers providers.refresh for its own cwd. The daemon's
+  // refresh path calls plugin.list for that location, which initializes
+  // the location's plugin registry (verified live: companion loads with
+  // no prompt and no session), so the heartbeat arrives during the open
+  // itself and the spawn can go unwrapped with proof in hand. Bounded
+  // and deduped per (cwd, file mtime); failure falls through to wrap.
+  // No restart is ever required: servers also reload plugins at prompt
+  // time, so any later prompt proves coverage the same way.
+  const refreshInflight = new Map<string, Promise<boolean>>();
+  const refreshFailedKeys = new Set<string>();
+
+  async function tryRefreshCover(cwd: string | null, paseo: any): Promise<boolean> {
+    const fileMtime = companionFileMtime();
+    if (fileMtime === null) return false;
+    const key = `${cwd ?? ""}@${fileMtime}`;
+    if (refreshFailedKeys.has(key)) return false;
+    const pending = refreshInflight.get(key);
+    if (pending) return pending;
+    const request = (async () => {
+      try {
+        if (typeof paseo?.providers?.refresh !== "function") return false;
+        const result = await withTimeout(
+          Promise.resolve().then(() =>
+            paseo.providers.refresh({ cwd: cwd ?? undefined, providers: ["opencode"] }),
+          ),
+          REFRESH_TIMEOUT_MS,
+        );
+        if (result.kind !== "value") {
+          log("companion.refresh_failed", { cwd, kind: result.kind });
+          return false;
+        }
+        const deadline = Date.now() + REFRESH_POLL_MS;
+        while (Date.now() < deadline) {
+          if (companionCovered()) return true;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        return companionCovered();
+      } catch (error) {
+        log("companion.refresh_failed", { cwd, error: errorText(error) });
+        return false;
+      } finally {
+        refreshInflight.delete(key);
+      }
+    })();
+    refreshInflight.set(key, request);
+    const covered = await request;
+    if (!covered) refreshFailedKeys.add(key);
+    return covered;
+  }
 
   // Provider launchWrap capability (docs: a wrap for a provider without it
   // fails the open). Feature-detected and cached; unknown means keep the
@@ -1035,13 +1090,23 @@ export default function contribute(server: PluginServerContext) {
       void ensureCompanionFile(pluginDir).catch(() => {});
     }
 
-    // Phase 3: OpenCode sessions on a companion-covered shared server need
-    // no wrap (the companion suppresses capture in-process). While coverage
-    // is unproven — companion just installed and no prompt has hot-loaded
-    // it yet — keep the wrap+env fallback. No restart is ever required:
-    // servers reload plugins at prompt time (verified live).
+    // OpenCode sessions on a companion-covered shared server need no wrap
+    // (the companion suppresses capture in-process). With coverage
+    // unproven, trigger a provider refresh for this spawn's cwd first:
+    // it initializes that location's plugins (companion included) and
+    // the resulting heartbeat proves coverage before the decision. Only
+    // if that fails does the wrap+env fallback below apply. No restart
+    // is ever required: servers also reload plugins at prompt time.
     if (request?.provider === "opencode" && companionCovered()) {
       log("open.classify", { ...base, action: "companion-covered" });
+      return request;
+    }
+    if (
+      request?.provider === "opencode" &&
+      companionFileMtime() !== null &&
+      (await tryRefreshCover(request?.cwd ?? null, paseo))
+    ) {
+      log("open.classify", { ...base, action: "companion-covered", viaRefresh: true });
       return request;
     }
 
