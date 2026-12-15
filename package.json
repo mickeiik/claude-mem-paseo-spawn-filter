@@ -1,7 +1,7 @@
 {
   "name": "claude-mem-paseo-spawn-filter",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
@@ -11,7 +11,8 @@
     "companion/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit && node --check companion/claude-mem-paseo-spawn-filter.js"
+    "typecheck": "tsc --noEmit && node --check companion/claude-mem-paseo-spawn-filter.js",
+    "test": "node --test tests/*.test.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.21.3",

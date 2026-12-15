@@ -30,8 +30,11 @@ import { pathToFileURL } from "node:url";
 // loopback listener, backed by the agentId -> sessionId mapping learned
 // from snapshots. While coverage is unproven (companion just installed, no
 // prompt has hot-loaded it yet), the wrap+env fallback above remains in
-// force. No restart is required: servers reload plugins at prompt time
-// (verified live). Non-opencode providers keep wrap+env.
+// force. Tested on Paseo 0.21.3 / OpenCode 2.5.1: servers reload plugins at
+// prompt time without a restart; upstream does not promise restart-free
+// loading and OpenCode docs note unwatched local dependencies may need a
+// restart. Non-opencode providers use wrap+env only when launchWrap support
+// is confirmed; otherwise opens fail open unchanged.
 //
 // Verified live on Paseo 0.21.3 (2026-12-15 spike + phases 2-3):
 // - agent.create.after / agent.turn.* payloads carry agent.parentAgentId
@@ -63,6 +66,35 @@ const HEARTBEAT_TTL_MS = 45_000;
 const REFRESH_TIMEOUT_MS = 3_000;
 const REFRESH_OVERALL_MS = 4_500;
 const REFRESH_FAILED_TTL_MS = 300_000;
+const FAIL_OPEN_NOTIFY_WINDOW_MS = 300_000;
+const FAIL_OPEN_NOTIFY_MAX_ENTRIES = 200;
+
+const FAIL_OPEN_NOTIFICATION_TEXT: Record<string, { title: string; body: string }> = {
+  "launchwrap-unknown": {
+    title: "claude-mem gate failed open: launch capability unknown",
+    body: "A spawned or background agent opened without the claude-mem gate because its provider's launch-wrap capability is unknown. Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+  },
+  "launchwrap-unsupported": {
+    title: "claude-mem gate failed open: provider cannot wrap launches",
+    body: "A spawned or background agent opened without the claude-mem gate because its provider does not support launchWrap. Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+  },
+  "discard-not-listening": {
+    title: "claude-mem gate failed open: discard listener unavailable",
+    body: "A spawned or background agent opened without the claude-mem gate because the local discard listener is not listening. Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+  },
+  "plugin-dir-unavailable": {
+    title: "claude-mem gate failed open: plugin wrapper unavailable",
+    body: "A spawned or background agent opened without the claude-mem gate because the plugin directory or wrapper.sh was unavailable. Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+  },
+  "open-before-error": {
+    title: "claude-mem gate failed open: open hook error",
+    body: "agent.open.before threw while classifying a Paseo agent, so the open proceeded unchanged (fail-open). Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+  },
+  "unknown-classification": {
+    title: "claude-mem gate failed open: agent classification unknown",
+    body: "An agent open could not be classified (no usable labels, registry entry, or snapshot), so it proceeded unchanged (fail-open). Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+  },
+};
 
 const SNAPSHOT_TIMEOUT_MS = 500;
 const SNAPSHOT_HIT_TTL_MS = 60_000;
@@ -414,6 +446,107 @@ export default function contribute(server: PluginServerContext) {
   const dataDir = pluginDataDir();
   const registry = createRegistry(dataDir);
 
+  // --- Notifications (non-blocking, never throw) ---------------------------------
+  // Sends through the host's notification surface and logs the outcome. Failure
+  // to notify must never affect filtering or an agent open.
+  async function sendPaseoNotification(
+    notification: { title: string; body: string; key: string },
+    meta: Record<string, unknown>,
+    legacyFailureLog?: string,
+  ): Promise<void> {
+    try {
+      const notifications = server.notifications;
+      if (typeof notifications?.send !== "function") {
+        log("notify.failed", {
+          ...meta,
+          key: notification.key,
+          error: "notifications-unavailable",
+        });
+        return;
+      }
+      const result = await notifications.send(notification);
+      let status: string | null = null;
+      let reason: string | null = null;
+      let notificationId: string | null = null;
+      if (result && typeof result === "object") {
+        status = typeof result.status === "string" ? result.status : null;
+        if (result.status === "suppressed") reason = result.reason;
+        if (result.status === "sent") notificationId = result.notificationId;
+      }
+      log("notify.result", {
+        ...meta,
+        key: notification.key,
+        status,
+        reason,
+        notificationId,
+      });
+    } catch (error) {
+      if (legacyFailureLog) log(legacyFailureLog, { error: errorText(error) });
+      log("notify.failed", {
+        ...meta,
+        key: notification.key,
+        error: errorText(error),
+      });
+    }
+  }
+
+  const failOpenNotifyAt = new Map<string, number>();
+
+  function notifyFailOpenFailure(reason: string, detail: Record<string, unknown>) {
+    try {
+      const cwd =
+        typeof detail.cwd === "string" && detail.cwd.trim().length > 0
+          ? detail.cwd
+          : "(unknown)";
+      const now = Date.now();
+      const rateKey = `${reason}@${cwd}`;
+      const last = failOpenNotifyAt.get(rateKey);
+      if (last !== undefined && now - last < FAIL_OPEN_NOTIFY_WINDOW_MS) {
+        log("failopen.notify_rate_limited", {
+          reason,
+          cwd,
+          retryAfterMs: FAIL_OPEN_NOTIFY_WINDOW_MS - (now - last),
+        });
+        return;
+      }
+      for (const [key, at] of failOpenNotifyAt) {
+        if (now - at >= FAIL_OPEN_NOTIFY_WINDOW_MS) failOpenNotifyAt.delete(key);
+      }
+      while (failOpenNotifyAt.size >= FAIL_OPEN_NOTIFY_MAX_ENTRIES) {
+        const oldest = failOpenNotifyAt.keys().next().value as string | undefined;
+        if (oldest === undefined) break;
+        failOpenNotifyAt.delete(oldest);
+      }
+      failOpenNotifyAt.set(rateKey, now);
+      const text = FAIL_OPEN_NOTIFICATION_TEXT[reason] ?? {
+        title: `claude-mem gate failed open: ${reason}`,
+        body: "A spawned or background agent opened without the claude-mem gate (fail-open). Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+      };
+      void sendPaseoNotification(
+        {
+          title: text.title,
+          body: text.body,
+          key: `fail-open-${reason}`,
+        },
+        {
+          kind: "fail-open",
+          reason,
+          cwd,
+          agentId: detail.agentId ?? null,
+          provider: detail.provider ?? null,
+          classification: detail.classification ?? null,
+          skipReason: detail.skipReason ?? null,
+        },
+      );
+    } catch (error) {
+      log("notify.failed", {
+        kind: "fail-open",
+        reason,
+        error: errorText(error),
+      });
+    }
+  }
+
   // --- Loopback listener: discard sink + companion verdict/hello routes -------
   // The discard sink serves the wrap+env fallback (non-OpenCode providers and
   // OpenCode before the companion is loaded). The /gate/* routes serve the
@@ -658,11 +791,12 @@ export default function contribute(server: PluginServerContext) {
 
   // --- Companion installation + coverage -----------------------------------------
   // No manual steps for the user: on load the gate copies the companion into
-  // the OpenCode plugins dir (next to claude-mem.js). Servers load it at
-  // their next prompt (prompt-time hot reload, verified live), or through
-  // the refresh-assisted bootstrap at a gated open. Until coverage is
-  // proven, gated OpenCode opens keep the wrap+env fallback. No restart
-  // is ever required.
+  // the OpenCode plugins dir (next to claude-mem.js). Tested on Paseo 0.21.3
+  // / OpenCode 2.5.1: servers load it at their next prompt (prompt-time hot
+  // reload), or through the refresh-assisted bootstrap at a gated open.
+  // Upstream does not promise restart-free loading; OpenCode docs note
+  // unwatched local dependencies may need a restart. Until coverage is
+  // proven, gated OpenCode opens keep the wrap+env fallback.
   function companionDestPath(): string {
     const configDir = process.env.OPENCODE_CONFIG_DIR
       ? process.env.OPENCODE_CONFIG_DIR
@@ -755,8 +889,9 @@ export default function contribute(server: PluginServerContext) {
   // no prompt and no session), so the heartbeat arrives during the open
   // itself and the spawn can go unwrapped with proof in hand. Bounded
   // and deduped per (cwd, file mtime); failure falls through to wrap.
-  // No restart is ever required: servers also reload plugins at prompt
-  // time, so any later prompt proves coverage the same way.
+  // Tested on OpenCode 2.5.1: servers also reload plugins at prompt time,
+  // so a later prompt can prove coverage; upstream does not promise
+  // restart-free loading.
   const refreshInflight = new Map<string, Promise<boolean>>();
   const refreshFailedUntil = new Map<string, number>();
   const refreshNotifiedKeys = new Set<string>();
@@ -782,13 +917,15 @@ export default function contribute(server: PluginServerContext) {
         refreshFailedUntil.set(key, now + REFRESH_FAILED_TTL_MS);
         if (!refreshNotifiedKeys.has(key)) {
           refreshNotifiedKeys.add(key);
-          void server.notifications
-            ?.send({
+          void sendPaseoNotification(
+            {
               title: "OpenCode companion is not loading",
-              body: "claude-mem Paseo spawn filter could not confirm its OpenCode companion loaded. Gated OpenCode agents will use dedicated fallback servers (about 300 MB RAM each while open) until this is fixed. Check the companion file in the OpenCode plugins directory and your OpenCode version; see plugin logs for details.",
+              body: "claude-mem Paseo spawn filter could not confirm its OpenCode companion loaded. Gated OpenCode agents will use dedicated fallback servers until this is fixed. Check the companion file in the OpenCode plugins directory, the Paseo/OpenCode plugin logs, and your Paseo/OpenCode versions; see plugin logs for details.",
               key: "companion-not-loading",
-            })
-            .catch((error) => log("companion.notify_failed", { error: errorText(error) }));
+            },
+            { kind: "companion-not-loading", cwd },
+            "companion.notify_failed",
+          );
         }
         return false;
       };
@@ -1227,6 +1364,9 @@ export default function contribute(server: PluginServerContext) {
 
     if (!wouldGate) {
       log("open.classify", { ...base, action: "unchanged" });
+      if (classification === "unknown" && GATE_MODE === "enabled") {
+        notifyFailOpenFailure("unknown-classification", base);
+      }
       return request;
     }
 
@@ -1252,8 +1392,9 @@ export default function contribute(server: PluginServerContext) {
     // unproven, trigger a provider refresh for this spawn's cwd first:
     // it initializes that location's plugins (companion included) and
     // the resulting heartbeat proves coverage before the decision. Only
-    // if that fails does the wrap+env fallback below apply. No restart
-    // is ever required: servers also reload plugins at prompt time.
+    // if that fails does the wrap+env fallback below apply. Tested on
+    // OpenCode 2.5.1: servers also reload plugins at prompt time; upstream
+    // does not promise restart-free loading.
     if (request?.provider === "opencode" && companionCovered()) {
       log("open.classify", { ...base, action: "companion-covered" });
       return request;
@@ -1281,6 +1422,10 @@ export default function contribute(server: PluginServerContext) {
         action: "unchanged",
         skipReason: "launchwrap-unknown",
       });
+      notifyFailOpenFailure("launchwrap-unknown", {
+        ...base,
+        skipReason: "launchwrap-unknown",
+      });
       return request;
     }
 
@@ -1293,6 +1438,10 @@ export default function contribute(server: PluginServerContext) {
         action: "unchanged",
         skipReason: "launchwrap-unsupported",
       });
+      notifyFailOpenFailure("launchwrap-unsupported", {
+        ...base,
+        skipReason: "launchwrap-unsupported",
+      });
       return request;
     }
 
@@ -1302,6 +1451,10 @@ export default function contribute(server: PluginServerContext) {
         action: "unchanged",
         skipReason: "discard-not-listening",
         discardError: discardState.lastError,
+      });
+      notifyFailOpenFailure("discard-not-listening", {
+        ...base,
+        skipReason: "discard-not-listening",
       });
       return request;
     }
@@ -1317,11 +1470,19 @@ export default function contribute(server: PluginServerContext) {
     }
     if (!dir) {
       log("open.classify", { ...base, action: "unchanged", skipReason: "plugin-dir-unavailable" });
+      notifyFailOpenFailure("plugin-dir-unavailable", {
+        ...base,
+        skipReason: "plugin-dir-unavailable",
+      });
       return request;
     }
 
     if (!existsSync(join(dir, "wrapper.sh"))) {
       log("open.classify", { ...base, action: "unchanged", skipReason: "plugin-dir-unavailable" });
+      notifyFailOpenFailure("plugin-dir-unavailable", {
+        ...base,
+        skipReason: "plugin-dir-unavailable",
+      });
       return request;
     }
 
@@ -1383,6 +1544,14 @@ export default function contribute(server: PluginServerContext) {
       return await classifyOpen(request, paseo);
     } catch (error) {
       log("open.before.error", { agentId: request?.agentId ?? null, error: errorText(error) });
+      notifyFailOpenFailure("open-before-error", {
+        agentId: request?.agentId ?? null,
+        cwd: request?.cwd ?? null,
+        provider: request?.provider ?? null,
+        classification: "unknown",
+        skipReason: "open-before-error",
+        error: errorText(error),
+      });
       return request;
     }
   });

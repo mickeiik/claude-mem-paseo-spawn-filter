@@ -1,9 +1,11 @@
 # claude-mem-paseo-spawn-filter
 
 A server-only [Paseo](https://paseo.sh) plugin that stops **Paseo agents spawned by
-another agent**, regardless of provider, from being counted as independent memory
-sessions by [claude-mem](https://github.com/thedotmack/claude-mem), while keeping
-agents the user launched themselves and sessions outside Paseo unchanged.
+another agent** from being counted as independent memory sessions by
+[claude-mem](https://github.com/thedotmack/claude-mem), while keeping agents the
+user launched themselves and sessions outside Paseo unchanged. OpenCode is the
+only provider tested end-to-end; unknown/non-OpenCode providers fail open
+unchanged when `launchWrap` is unavailable or unknown.
 
 This is not a claude-mem integration. The proper integrations (the Claude Code
 hooks, the OpenCode plugin) capture tool calls and inject memory from a worker;
@@ -29,12 +31,14 @@ A provider-side claude-mem client (for example the OpenCode plugin) cannot expre
 this: it never sends agent provenance, and provider sessions carry no parent link
 for Paseo spawns. Paseo itself knows exactly
 who spawned whom (`parentAgentId` on every lifecycle hook payload), so this filter
-lives here, at the Paseo level, provider-agnostic.
+lives here, at the Paseo level, rather than inside a provider.
 
 ## Semantics
 
 - **Drop** (not counted, no observer cost): Paseo agents with `parentAgentId != null`,
-  and `background` helper agents, regardless of provider.
+  and `background` helper agents. This applies end-to-end to OpenCode agents, and
+  to other providers only when Paseo reports launch-wrap support; otherwise those
+  opens fail open unchanged (see Providers).
 - **Keep**: user-launched Paseo agents (roots in the UI), for any provider, and
   sessions outside Paseo (interactive OpenCode sessions, for example).
 - **Not an integration**: it captures nothing and injects nothing. Gated agents
@@ -45,21 +49,27 @@ lives here, at the Paseo level, provider-agnostic.
   `CLAUDE_MEM_SKIP_AGENT_TYPES`, which govern native subagent observations at a
   different layer. Installing and enabling the plugin is the opt-in;
   `paseo plugin disable` (or `remove`) is the opt-out.
-- **Providers**: tested end-to-end with OpenCode agents in Paseo. For other
-  Paseo providers it should work the same way, provided the provider passes the
-  plugin's launch wrap and environment into the agent process and that provider's
-  claude-mem client takes the worker URL from the environment; this is not yet
-  tested for other providers.
+- **Providers**: OpenCode is the only provider tested end-to-end (Paseo 0.21.3 /
+  OpenCode 2.5.1, 2026-12-15). For unknown/non-OpenCode providers this plugin
+  fails open unchanged when `launchWrap` support is unavailable or unknown; it
+  only wraps when Paseo reports `launchWrap` support, and that provider's
+  claude-mem client must take the worker URL from the environment. Other
+  providers are not live-tested.
 - **OpenCode companion (automatic)**: for the opencode provider, this plugin
   automatically installs a small companion plugin
   (`companion/claude-mem-paseo-spawn-filter.js`) into the OpenCode plugins
-  directory next to claude-mem. No manual steps and no restart: OpenCode
-  servers load it at the next prompt. Gated OpenCode sessions then run on the
+  directory next to claude-mem. Tested on Paseo 0.21.3 / OpenCode 2.5.1:
+  OpenCode servers loaded it at their next prompt without a restart; upstream
+  does not promise restart-free plugin loading, and OpenCode docs note unwatched
+  local dependencies may need a restart. Gated OpenCode sessions then run on the
   shared server with capture suppressed in-process, instead of each getting a
   dedicated server. With coverage unproven, the first gated open triggers a
   provider refresh for its own cwd (which loads the companion for that
   location) and re-checks before deciding; the launch-wrap fallback applies
   only if that still yields no heartbeat.
+- **Compatibility**: requires Paseo `>=0.21.3 <0.22.0` (manifest range; not a
+  runtime guarantee). Latest recorded live verification: Paseo 0.21.3 /
+  OpenCode 2.5.1 on 2026-12-15; newer upstream versions were not live-tested.
 - OpenCode-internal Task children (`explore`/`general` inside a session) are *not*
   this plugin's concern; the CT 124 filter (`pve-tools`, `claude-mem-filter`) drops
   those centrally for interactive sessions.
@@ -107,35 +117,64 @@ dropped even after detach, because their `background` flag is fixed at creation.
      endpoint by OpenCode session id (mapping learned from snapshots at
      `create.after`), fakes `200 {}` for capture posts, strips memory-context
      blocks, and blanks `claude_mem_*` tool results for gated sessions.
-   - **Otherwise:** return a launch **wrap** (transparent exec script) plus
-     `env.CLAUDE_MEM_WORKER_URL` pointing at a discard listener the plugin runs
-     on loopback. A supporting provider starts the wrapped session separately
-     (verified with OpenCode, which gives it a dedicated server carrying the
-     hook env), so the claude-mem client inside spawned agents posts to
-     nowhere: not counted, and not memory-fed either.
+   - **Otherwise (when `launchWrap` is supported):** return a launch **wrap**
+     (transparent exec script) plus `env.CLAUDE_MEM_WORKER_URL` pointing at a
+     discard listener the plugin runs on loopback. A supporting provider starts
+     the wrapped session separately (verified with OpenCode, which gives it a
+     dedicated server carrying the hook env), so the claude-mem client inside
+     spawned agents posts to nowhere: not counted, and not memory-fed either.
+     Providers without confirmed `launchWrap` support fail open unchanged.
    Roots open unwrapped, unchanged.
 3. Fail-open everywhere: unknown classification → unchanged request (counts
    normally). Rollout was log-only first, then enabled (see Status).
 
 ## Install
 
+Prerequisite: Paseo's global **Enable plugins** setting must be enabled.
+Trust warning: Paseo plugins run unsandboxed with your user privileges; review
+this repository before installing.
+
+Install or upgrade a tagged release (replace `OWNER` with the GitHub repository
+owner; the release workflow requires README to contain the actual
+`github:<owner>/<repo>` before publishing a release):
+
 ```bash
-paseo plugin init --server-only /path/to/claude-mem-paseo-spawn-filter   # already scaffolded in this repo
-cd /path/to/claude-mem-paseo-spawn-filter && npm install && npm run typecheck
-paseo plugin install /path/to/claude-mem-paseo-spawn-filter
+paseo plugin install github:OWNER/claude-mem-paseo-spawn-filter --ref v0.1.0
+paseo plugin update claude-mem-paseo-spawn-filter --ref v0.1.0
 paseo plugin ls                     # claude-mem-paseo-spawn-filter should show running
 paseo plugin logs claude-mem-paseo-spawn-filter
 ```
 
+`--ref v0.1.0` pins the revision selected for the install or update. Plain
+`paseo plugin update claude-mem-paseo-spawn-filter` follows the repository's
+default HEAD and may propose unreleased code; pass `--ref` on each update to
+stay on a tag. A pinned ref only selects the initial/update revision; it does
+not prevent later updates from selecting another revision if you omit `--ref`.
+
+Local development install from a checkout:
+
+```bash
+cd /path/to/claude-mem-paseo-spawn-filter
+npm ci && npm run typecheck && npm test
+paseo plugin install /path/to/claude-mem-paseo-spawn-filter
+```
+
 Installing this plugin also copies the companion into the OpenCode plugins
 directory (`~/.config/opencode/plugins/claude-mem-paseo-spawn-filter.js`)
-automatically. There is nothing else to install and no restart: OpenCode
-servers load the companion at their next prompt (verified live). Per daemon
-machine: this workstation now; CT 123's Paseo (`dev` user) when its agents get
-enrolled in claude-mem. Rollback: `paseo plugin disable claude-mem-paseo-spawn-filter`
-(or `remove`); opens then proceed unwrapped, cached verdicts expire within a
-minute, and the auto-installed companion file is deleted automatically
-(re-enabling recreates it), so no manual cleanup remains.
+automatically. Tested on Paseo 0.21.3 / OpenCode 2.5.1, OpenCode servers loaded
+the companion at their next prompt. Upstream does not promise restart-free
+behavior; OpenCode docs note that unwatched local dependencies may need a
+restart. There is nothing else to install. Per daemon machine: this workstation
+now; CT 123's Paseo (`dev` user) when its agents get enrolled in claude-mem.
+Rollback: `paseo plugin disable claude-mem-paseo-spawn-filter` (or `remove`);
+opens then proceed unwrapped and cached companion verdicts expire. The
+auto-installed companion file is deleted automatically only when cleanup finds
+it still byte-identical to the shipped companion (or, if the plugin directory
+could not resolve, carrying the companion's own id marker); a failed or
+unmodified-check cleanup can leave it in place. Plugin data under
+`~/.paseo/plugin-data/claude-mem-paseo-spawn-filter/` (`registry.json` and
+`gate-token`) is NOT removed by cleanup; see
+[`docs/maintenance.md`](docs/maintenance.md) for the retirement runbook.
 
 ## Status
 
@@ -175,7 +214,7 @@ Phase 2 implemented and verified live on the workstation
 - Cleanup: all test agents were archived, their sessions deleted through the
   worker API, and the temporary test workspace archived.
 - Rollout: enabled on the workstation. CT 123 was checked but not installed:
-  its Paseo is 0.18.2 (plugin manifest requires >= 0.21.3) and `dev` is not yet
+  its Paseo is 0.18.2 (plugin manifest requires >=0.21.3 <0.22.0) and `dev` is not yet
   enrolled in claude-mem. The CT 124 sidecar filter is unchanged and still
   covers OpenCode-internal Task children as a safety net.
 - Rename and docs: renamed from `claude-mem-paseo-gate` to
@@ -185,7 +224,9 @@ Phase 2 implemented and verified live on the workstation
   observations, no CT 124 row) before being archived. README and OVERVIEW.md now
   state explicitly that this is not a claude-mem integration, that it is
   unconditional (it does not follow the subagent skip settings), and that it is
-  provider-agnostic with OpenCode as the only end-to-end tested provider.
+  designed at the Paseo level with OpenCode as the only end-to-end tested
+  provider; unknown/non-OpenCode providers fail open unchanged unless
+  `launchWrap` support is confirmed.
 - Phase 3 (companion, shipped): for OpenCode, the auto-installed companion
   suppresses capture in-process on the shared server (loopback verdicts by
   session id; agent→session mapping learned from snapshots at
@@ -197,8 +238,14 @@ Phase 2 implemented and verified live on the workstation
   results, while unseeded sessions recorded normally. A
   wrapper-around-claude-mem alternative was also live-proven and
   deliberately not shipped (prototype in git history, commit `ead7dbd`).
-- Hot reload: plugin loading is lazy per prompt — a running OpenCode 2.5.1
-  server picks up added/replaced plugin files at the next prompt, with no
-  restart of OpenCode or Paseo. Coverage keys on heartbeat *load* time; the
-  wrap fallback covers gated opens until the first post-install prompt
-  lands.
+- Hot reload: tested on Paseo 0.21.3 / OpenCode 2.5.1, plugin loading was lazy
+  per prompt — a running OpenCode 2.5.1 server picked up added/replaced plugin
+  files at the next prompt without restarting OpenCode or Paseo. Upstream does
+  not promise restart-free behavior, and OpenCode docs note unwatched local
+  dependencies may need a restart. Coverage keys on heartbeat *load* time; the
+  wrap fallback covers gated opens until the first post-install prompt lands.
+- Fail-open notifications: companion coverage failure and fail-open filtering
+  failures send best-effort Paseo notifications through the host. The companion
+  notification is attempted once per cwd and companion mtime per plugin process
+  (Paseo may dedupe short-term); delivery is not guaranteed. Other fail-open
+  alerts are rate-limited per reason and cwd (5 minutes).

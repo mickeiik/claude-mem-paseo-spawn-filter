@@ -1,0 +1,167 @@
+name: Maintenance
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*.*.*"
+  pull_request:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: CI
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26.15.0"
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+      - name: Validate wrapper script
+        run: |
+          set -euo pipefail
+          sh -n wrapper.sh
+          test -x wrapper.sh
+
+  upstream-watch:
+    name: Weekly upstream watch
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26.15.0"
+      - name: Install dependencies
+        run: npm ci
+      - name: Install latest @getpaseo/plugin and typecheck (non-blocking)
+        id: latest-typecheck
+        continue-on-error: true
+        run: npm install --no-save --package-lock=false @getpaseo/plugin@latest && npm run typecheck
+      - name: Run upstream watcher
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          MAINTENANCE_OWNER: ${{ vars.MAINTENANCE_OWNER }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          LATEST_TYPECHECK_OUTCOME: ${{ steps.latest-typecheck.outcome }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node scripts/upstream-watch.mjs
+
+  release:
+    name: Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26.15.0"
+      - name: Validate tag, changelog, and README
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag '$TAG' must match vX.Y.Z"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::Tag version $VERSION does not match package.json version $PKG_VERSION"
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "::error::Tag commit $(git rev-parse HEAD) is not on origin/main"
+            exit 1
+          fi
+          if ! grep -Fq "github:${GITHUB_REPOSITORY}" README.md; then
+            echo "::error::README.md must contain the actual install source github:${GITHUB_REPOSITORY} (replace the OWNER placeholder)"
+            exit 1
+          fi
+          if ! grep -Fq -- "--ref v${VERSION}" README.md; then
+            echo "::error::README.md must contain a --ref v${VERSION} install/update example"
+            exit 1
+          fi
+          NOTES_FILE="${RUNNER_TEMP}/release-notes-${VERSION}.md"
+          VERSION="$VERSION" NOTES_FILE="$NOTES_FILE" node <<'NODE'
+          const fs = require("node:fs");
+          const version = process.env.VERSION;
+          const notesFile = process.env.NOTES_FILE;
+          const lines = fs.readFileSync("CHANGELOG.md", "utf8").split(/\r?\n/);
+          const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const heading = new RegExp(`^##\\s+\\[?${escaped}\\]?(?:\\s|$)`);
+          const start = lines.findIndex((line) => heading.test(line));
+          if (start === -1) {
+            console.error(`::error::CHANGELOG.md has no section heading for ${version}`);
+            process.exit(1);
+          }
+          let end = lines.length;
+          for (let i = start + 1; i < lines.length; i += 1) {
+            if (/^##\s+/.test(lines[i])) {
+              end = i;
+              break;
+            }
+          }
+          const notes = lines.slice(start + 1, end).join("\n").trim();
+          if (!notes) {
+            console.error(`::error::CHANGELOG.md section for ${version} is empty`);
+            process.exit(1);
+          }
+          fs.writeFileSync(notesFile, `${notes}\n`);
+          console.log(`Extracted release notes for ${version} from CHANGELOG.md`);
+          NODE
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck, test, and validate wrapper
+        run: |
+          set -euo pipefail
+          npm run typecheck
+          npm test
+          sh -n wrapper.sh
+          test -x wrapper.sh
+      - name: Create GitHub Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          NOTES_FILE="${RUNNER_TEMP}/release-notes-${VERSION}.md"
+          if [ ! -s "$NOTES_FILE" ]; then
+            echo "::error::Release notes file is missing: $NOTES_FILE"
+            exit 1
+          fi
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$NOTES_FILE"
