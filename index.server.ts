@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 
 // claude-mem Paseo gate — phase 2.
 //
-// Goal (see HANDOFF.md): stop Paseo agents that were *spawned by another agent*
+// Goal: stop Paseo agents that were *spawned by another agent*
 // (or background helpers) from being counted by claude-mem, while keeping
 // agents the user launched themselves and interactive OpenCode sessions.
 //

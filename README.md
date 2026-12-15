@@ -93,7 +93,7 @@ dropped even after detach, because their `background` flag is fixed at creation.
    spawned agents posts to nowhere: not counted, and not memory-fed either.
    Roots open unwrapped, unchanged.
 3. Fail-open everywhere: unknown classification → unchanged request (counts
-   normally). Rollout is log-only first, then enabled, per HANDOFF.md.
+   normally). Rollout was log-only first, then enabled (see Status).
 
 ## Install
 
@@ -111,8 +111,8 @@ agents get enrolled in claude-mem. Rollback: `paseo plugin disable claude-mem-pa
 
 ## Status
 
-Phase 1 spike done (log-only hooks verified live on Paseo 0.21.3 — see HANDOFF.md
-for the evidence list). Phase 2 implemented and verified live on the workstation
+Phase 1 spike done (log-only hooks verified live on Paseo 0.21.3).
+Phase 2 implemented and verified live on the workstation
 (Paseo 0.21.3, 2026-12-15), enabled (`GATE_MODE = "enabled"` in
 `index.server.ts`):
 
