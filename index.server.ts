@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServer, type Server } from "node:http";
 import { readFileSync, statSync } from "node:fs";
-import { mkdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1166,12 +1166,34 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  return () => {
+  return async () => {
     try {
       discardServer?.close();
       (discardServer as any)?.closeAllConnections?.();
     } catch (error) {
       log("discard.close_failed", { error: errorText(error) });
+    }
+    // Remove the auto-installed companion so disable/remove leaves no
+    // residue. Cleanup also runs on reload, where the next load re-drops
+    // the file (ensureCompanionFile) and the wrap fallback covers the
+    // brief window. Only delete when the file is still exactly ours.
+    try {
+      if (pluginDir) {
+        const dest = companionDestPath();
+        const source = readFileSync(join(pluginDir, "companion", COMPANION_FILENAME), "utf8");
+        let existing: string | null = null;
+        try {
+          existing = readFileSync(dest, "utf8");
+        } catch {
+          existing = null;
+        }
+        if (existing !== null && existing === source) {
+          await unlink(dest);
+          log("companion.removed", { path: dest });
+        }
+      }
+    } catch (error) {
+      log("companion.remove_failed", { error: errorText(error) });
     }
   };
 }
