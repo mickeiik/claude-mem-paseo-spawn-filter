@@ -40,7 +40,7 @@ const PLUGIN_ID = "claude-mem-paseo-gate";
 const PARENT_LABEL = "paseo.parent-agent-id";
 const DISCARD_HOST = "127.0.0.1";
 const DISCARD_PORT = 37999;
-const GATE_MODE: "log-only" | "enabled" = "log-only";
+const GATE_MODE: "log-only" | "enabled" = "enabled";
 
 const SNAPSHOT_TIMEOUT_MS = 500;
 const SNAPSHOT_HIT_TTL_MS = 60_000;

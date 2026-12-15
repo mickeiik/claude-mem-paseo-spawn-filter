@@ -61,5 +61,34 @@ agents get enrolled in claude-mem. Rollback: `paseo plugin disable claude-mem-pa
 ## Status
 
 Phase 1 spike done (log-only hooks verified live on Paseo 0.21.3 — see HANDOFF.md
-for the evidence list). Phase 2 (registry + gating + tests) is the work described
-in HANDOFF.md; nothing here affects capture until the gate is deliberately enabled.
+for the evidence list). Phase 2 implemented and verified live on the workstation
+(Paseo 0.21.3, 2026-12-15), enabled (`GATE_MODE = "enabled"` in
+`index.server.ts`):
+
+- Registry: persisted under
+  `~/.paseo/plugin-data/claude-mem-paseo-gate/registry.json`; first-hook seed via
+  the feature-detected internal `DaemonClient.fetchAgents` loaded 669 agents
+  (416 with a parent, 3 background) and degraded cleanly when unavailable.
+  `create.after`/`turn.*`/`close.after`/`archive.after` keep it current.
+- Snapshot fallback: `paseo.agents.ref(agentId).refresh()` on a registry miss is
+  bounded (500 ms) and cached; its keys were logged once and snapshots carry
+  `labels["paseo.parent-agent-id"]` (no top-level `parentAgentId`). Note that
+  `agent.open.before` requests also carry `labels` with the parent label for
+  spawns; absent parent label is treated as root (fail-open, counted normally).
+- Log-only: a spawned test child logged
+  `classification:"spawned", decision:"would-gate", action:"log-only"`; a
+  CLI-launched root logged `classification:"root", decision:"keep",
+  action:"unchanged"`; both opened and recorded an `sdk_sessions` row in CT 124.
+- Enabled: a new spawned test child logged `action:"wrap+env"` with
+  `wrapper.sh` and the loopback discard URL; its dedicated OpenCode server hit
+  `127.0.0.1:37999` (`/api/health`, `/api/sessions/init`, `/api/context/inject`,
+  `/api/sessions/observations`, `/api/sessions/summarize`) and left **no**
+  `sdk_sessions` row in CT 124. A new root test agent and an interactive
+  `opencode run` in the checkout each recorded a new row normally. The discard
+  listener answers 200 `{}` to everything and streams nothing.
+- Cleanup: all test agents were archived, their sessions deleted through the
+  worker API, and the temporary test workspace archived.
+- Rollout: enabled on the workstation. CT 123 was checked but not installed:
+  its Paseo is 0.18.2 (plugin manifest requires >= 0.21.3) and `dev` is not yet
+  enrolled in claude-mem. The CT 124 sidecar filter is unchanged and still
+  covers OpenCode-internal Task children as a safety net.
