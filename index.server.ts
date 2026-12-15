@@ -1,6 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createServer, type Server } from "node:http";
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -33,7 +33,7 @@ import { pathToFileURL } from "node:url";
 // force. No restart is required: servers reload plugins at prompt time
 // (verified live). Non-opencode providers keep wrap+env.
 //
-// Verified live on Paseo 0.21.3 (2026-12-15 spike + phase 2):
+// Verified live on Paseo 0.21.3 (2026-12-15 spike + phases 2-3):
 // - agent.create.after / agent.turn.* payloads carry agent.parentAgentId
 //   (null for user-launched roots, the spawning agent's id for spawns).
 // - agent.open.before fires BEFORE create.after for a new agent, and its
@@ -63,7 +63,6 @@ const HEARTBEAT_TTL_MS = 45_000;
 const REFRESH_TIMEOUT_MS = 3_000;
 const REFRESH_OVERALL_MS = 4_500;
 const REFRESH_FAILED_TTL_MS = 300_000;
-const UNKNOWN_VERDICT_TTL_MS = 5_000;
 
 const SNAPSHOT_TIMEOUT_MS = 500;
 const SNAPSHOT_HIT_TTL_MS = 60_000;
@@ -460,14 +459,21 @@ export default function contribute(server: PluginServerContext) {
     const file = join(dir, "gate-token");
     try {
       const existing = readFileSync(file, "utf8").trim();
-      if (/^[A-Za-z0-9_-]{43}$/.test(existing)) return existing;
+      if (/^[A-Za-z0-9_-]{43}$/.test(existing)) {
+        try {
+          chmodSync(file, 0o600);
+        } catch {
+          // Best-effort tightening only.
+        }
+        return existing;
+      }
     } catch {
       // Missing/unreadable: (re)generate below.
     }
     const token = randomBytes(32).toString("base64url");
     try {
       mkdirSync(dir, { recursive: true });
-      const temp = `${file}.${process.pid}.tmp`;
+      const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
       writeFileSync(temp, token, { mode: 0o600, flag: "wx" });
       renameSync(temp, file);
     } catch (error) {
@@ -476,16 +482,18 @@ export default function contribute(server: PluginServerContext) {
     return token;
   }
   const gateToken = ensureGateToken(dataDir);
+  const gateTokenBuf = Buffer.from(gateToken);
 
   async function handleGateRequest(req: any, res: any) {
     try {
       const url = new URL(req.url ?? "/", `http://${DISCARD_HOST}:${DISCARD_PORT}`);
       if (url.pathname.startsWith("/gate/")) {
         const presented = req.headers?.["x-gate-token"];
+        const presentedBuf = typeof presented === "string" ? Buffer.from(presented) : null;
         const valid =
-          typeof presented === "string" &&
-          presented.length === gateToken.length &&
-          timingSafeEqual(Buffer.from(presented), Buffer.from(gateToken));
+          presentedBuf !== null &&
+          presentedBuf.length === gateTokenBuf.length &&
+          timingSafeEqual(presentedBuf, gateTokenBuf);
         if (!valid) {
           res.writeHead(403, { "Content-Type": "application/json" });
           res.end("{}");
@@ -556,6 +564,14 @@ export default function contribute(server: PluginServerContext) {
   let discardRetryTimer: NodeJS.Timeout | null = null;
   let discardAttempts = 0;
 
+  function scheduleDiscardRetry() {
+    if (discardDisposed) return;
+    const wait = Math.min(500 * 2 ** discardAttempts, 5_000);
+    discardAttempts += 1;
+    discardRetryTimer = setTimeout(startDiscardListener, wait);
+    discardRetryTimer.unref?.();
+  }
+
   function startDiscardListener() {
     if (discardDisposed) return;
     discardServer = createServer((req, res) => {
@@ -570,12 +586,14 @@ export default function contribute(server: PluginServerContext) {
         attempt: discardAttempts,
         error: discardState.lastError,
       });
-      if (!discardDisposed) {
-        const wait = Math.min(500 * 2 ** discardAttempts, 5_000);
-        discardAttempts += 1;
-        discardRetryTimer = setTimeout(startDiscardListener, wait);
-        discardRetryTimer.unref?.();
+      // Close the failed server before retrying so a post-listen error
+      // cannot leave a competing socket bound to the same port.
+      try {
+        discardServer?.close(() => {});
+      } catch {
+        // Already closed.
       }
+      scheduleDiscardRetry();
     });
     discardServer.listen(DISCARD_PORT, DISCARD_HOST, () => {
       discardAttempts = 0;
@@ -589,6 +607,7 @@ export default function contribute(server: PluginServerContext) {
   } catch (error) {
     discardState.lastError = errorText(error);
     log("discard.error", { host: DISCARD_HOST, port: DISCARD_PORT, error: discardState.lastError });
+    scheduleDiscardRetry();
   }
 
   // --- Plugin directory resolution (for wrapper.sh) ------------------------------
@@ -740,6 +759,7 @@ export default function contribute(server: PluginServerContext) {
   // time, so any later prompt proves coverage the same way.
   const refreshInflight = new Map<string, Promise<boolean>>();
   const refreshFailedUntil = new Map<string, number>();
+  const refreshNotifiedKeys = new Set<string>();
 
   async function tryRefreshCover(cwd: string | null, paseo: any): Promise<boolean> {
     const fileMtime = companionFileMtime();
@@ -755,7 +775,21 @@ export default function contribute(server: PluginServerContext) {
     const request = (async () => {
       const startedAt = Date.now();
       const fail = () => {
-        refreshFailedUntil.set(key, Date.now() + REFRESH_FAILED_TTL_MS);
+        const now = Date.now();
+        for (const [k, until] of refreshFailedUntil) {
+          if (until <= now) refreshFailedUntil.delete(k);
+        }
+        refreshFailedUntil.set(key, now + REFRESH_FAILED_TTL_MS);
+        if (!refreshNotifiedKeys.has(key)) {
+          refreshNotifiedKeys.add(key);
+          void server.notifications
+            ?.send({
+              title: "OpenCode companion is not loading",
+              body: "claude-mem Paseo spawn filter could not confirm its OpenCode companion loaded. Gated OpenCode agents will use dedicated fallback servers (about 300 MB RAM each while open) until this is fixed. Check the companion file in the OpenCode plugins directory and your OpenCode version; see plugin logs for details.",
+              key: "companion-not-loading",
+            })
+            .catch((error) => log("companion.notify_failed", { error: errorText(error) }));
+        }
         return false;
       };
       try {
@@ -832,9 +866,11 @@ export default function contribute(server: PluginServerContext) {
 
   // --- Registry seeding at first hook --------------------------------------------
   let seedPromise: Promise<void> | null = null;
+  let seedRetryAfter = 0;
 
   function ensureSeeded(): Promise<void> {
     if (seedPromise) return seedPromise;
+    if (Date.now() < seedRetryAfter) return Promise.resolve();
     let seedSucceeded = false;
     seedPromise = (async () => {
       const daemon = await connectHostDaemon();
@@ -892,7 +928,10 @@ export default function contribute(server: PluginServerContext) {
     // Failure must not poison future hooks forever: allow a retry on the
     // next hook when this attempt did not complete a seed.
     void seedPromise.then(() => {
-      if (!seedSucceeded) seedPromise = null;
+      if (!seedSucceeded) {
+        seedPromise = null;
+        seedRetryAfter = Date.now() + 30_000;
+      }
     });
     return seedPromise;
   }
@@ -1028,8 +1067,11 @@ export default function contribute(server: PluginServerContext) {
     }
   }
 
+  let updatesRetryAfter = 0;
+
   function ensureAgentUpdates(paseo: any) {
     if (updatesStarted || typeof paseo?.agents?.list !== "function") return;
+    if (Date.now() < updatesRetryAfter) return;
     updatesStarted = true;
     void Promise.resolve()
       .then(() =>
@@ -1044,6 +1086,7 @@ export default function contribute(server: PluginServerContext) {
         if (!subscription || typeof subscription.subscribe !== "function") {
           log("updates.unavailable", { reason: "no subscription" });
           updatesStarted = false;
+          updatesRetryAfter = Date.now() + 30_000;
           return;
         }
         subscription.subscribe({
@@ -1052,12 +1095,14 @@ export default function contribute(server: PluginServerContext) {
           error: (error: any) => {
             log("updates.error", { error: errorText(error) });
             updatesStarted = false;
+            updatesRetryAfter = Date.now() + 30_000;
           },
         });
       })
       .catch((error: any) => {
         log("updates.failed", { error: errorText(error) });
         updatesStarted = false;
+        updatesRetryAfter = Date.now() + 30_000;
       });
   }
 
@@ -1222,6 +1267,23 @@ export default function contribute(server: PluginServerContext) {
       return request;
     }
 
+    // Unknown capability (fetch failed/pending/entry missing) must not
+    // wrap a non-OpenCode provider: a wrap there would fail the open.
+    // Fail open to counted instead. OpenCode is verified launchWrap-capable,
+    // so its existing false check below still applies it normally.
+    if (
+      request?.provider &&
+      request.provider !== "opencode" &&
+      launchWrapByProvider?.get(request.provider) !== true
+    ) {
+      log("open.classify", {
+        ...base,
+        action: "unchanged",
+        skipReason: "launchwrap-unknown",
+      });
+      return request;
+    }
+
     if (
       request?.provider &&
       launchWrapByProvider?.get(request.provider) === false
@@ -1254,6 +1316,11 @@ export default function contribute(server: PluginServerContext) {
       if (resolved.kind === "value") dir = resolved.value;
     }
     if (!dir) {
+      log("open.classify", { ...base, action: "unchanged", skipReason: "plugin-dir-unavailable" });
+      return request;
+    }
+
+    if (!existsSync(join(dir, "wrapper.sh"))) {
       log("open.classify", { ...base, action: "unchanged", skipReason: "plugin-dir-unavailable" });
       return request;
     }
@@ -1385,6 +1452,10 @@ export default function contribute(server: PluginServerContext) {
     // the file (ensureCompanionFile) and the wrap fallback covers the
     // brief window. Only delete when the file is still exactly ours.
     try {
+      if (!pluginDir) {
+        const resolved = await withTimeout(resolvePluginDir(), 2_000);
+        if (resolved.kind === "value" && resolved.value) pluginDir = resolved.value;
+      }
       const dest = companionDestPath();
       let existing: string | null = null;
       try {

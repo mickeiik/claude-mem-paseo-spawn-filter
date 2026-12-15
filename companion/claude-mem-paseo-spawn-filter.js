@@ -99,6 +99,7 @@ const verdictInflight = new Map(); // sessionID -> Promise<verdict state>
 // detach+reload, flushed when the verdict flips to known not-gated.
 // key -> { posts: [{url, body}], bytes, expiresAt }
 const suppressedBuffers = new Map();
+const flushInflight = new Map(); // buffer key -> Promise<void> (serialize per agent)
 
 export default {
   id: "claude-mem-paseo-spawn-filter",
@@ -141,26 +142,37 @@ export default {
     }
 
     async function flushBuffer(key) {
-      const entry = suppressedBuffers.get(key);
-      if (!entry || entry.posts.length === 0) return;
-      const startedAt = Date.now();
-      while (entry.posts.length > 0 && Date.now() - startedAt < FLUSH_DEADLINE_MS) {
-        const post = entry.posts[0];
-        try {
-          const response = await originalFetch(post.url, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: post.body,
-            signal: abortAfter(2_000),
-          });
-          if (!response?.ok) break;
-        } catch {
-          break;
+      const pendingFlush = flushInflight.get(key);
+      if (pendingFlush) return pendingFlush;
+      const request = (async () => {
+        const entry = suppressedBuffers.get(key);
+        if (!entry || entry.posts.length === 0) return;
+        const startedAt = Date.now();
+        while (entry.posts.length > 0 && Date.now() - startedAt < FLUSH_DEADLINE_MS) {
+          const post = entry.posts[0];
+          try {
+            const remaining = FLUSH_DEADLINE_MS - (Date.now() - startedAt);
+            const response = await originalFetch(post.url, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: post.body,
+              signal: abortAfter(Math.max(250, Math.min(2_000, remaining))),
+            });
+            if (!response?.ok) break;
+          } catch {
+            break;
+          }
+          entry.posts.shift();
+          entry.bytes -= post.body.length;
         }
-        entry.posts.shift();
-        entry.bytes -= post.body.length;
+        if (entry.posts.length === 0) suppressedBuffers.delete(key);
+      })();
+      flushInflight.set(key, request);
+      try {
+        await request;
+      } finally {
+        flushInflight.delete(key);
       }
-      if (entry.posts.length === 0) suppressedBuffers.delete(key);
     }
 
     async function fetchVerdict(sessionID) {
@@ -282,8 +294,15 @@ export default {
       return originalFetch(input, init);
     }
 
-    if (!globalThis[PATCHED]) {
-      globalThis[PATCHED] = originalFetch;
+    // Refcounted single patch owner: a second setup without dispose of
+    // the first (host-dependent) shares the first patch; only the last
+    // cleanup restores the original fetch.
+    let patchState = globalThis[PATCHED];
+    if (patchState && typeof patchState === "object" && "patchedFetch" in patchState) {
+      patchState.refs += 1;
+    } else {
+      patchState = { originalFetch, patchedFetch, refs: 1 };
+      globalThis[PATCHED] = patchState;
       globalThis.fetch = patchedFetch;
     }
 
@@ -331,11 +350,24 @@ export default {
       void sendHello();
       const helloTimer = setInterval(() => void sendHello(), HELLO_INTERVAL_MS);
       helloTimer.unref?.();
-      const heartbeatState = { timer: helloTimer };
+      const heartbeatState = { timer: helloTimer, refs: 1 };
       globalThis[HEARTBEAT_STATE] = heartbeatState;
       stopHeartbeat = () => {
-        clearInterval(helloTimer);
-        if (globalThis[HEARTBEAT_STATE] === heartbeatState) delete globalThis[HEARTBEAT_STATE];
+        heartbeatState.refs -= 1;
+        if (heartbeatState.refs <= 0) {
+          clearInterval(helloTimer);
+          if (globalThis[HEARTBEAT_STATE] === heartbeatState) delete globalThis[HEARTBEAT_STATE];
+        }
+      };
+    } else {
+      const existingState = globalThis[HEARTBEAT_STATE];
+      existingState.refs += 1;
+      stopHeartbeat = () => {
+        existingState.refs -= 1;
+        if (existingState.refs <= 0) {
+          clearInterval(existingState.timer);
+          if (globalThis[HEARTBEAT_STATE] === existingState) delete globalThis[HEARTBEAT_STATE];
+        }
       };
     }
 
@@ -431,9 +463,12 @@ export default {
     return async () => {
       stopHeartbeat();
       await Promise.allSettled(registrations.map((r) => r.dispose?.()));
-      if (globalThis.fetch === patchedFetch && globalThis[PATCHED] === originalFetch) {
-        globalThis.fetch = originalFetch;
-        delete globalThis[PATCHED];
+      patchState.refs -= 1;
+      if (patchState.refs <= 0) {
+        if (globalThis.fetch === patchState.patchedFetch) {
+          globalThis.fetch = patchState.originalFetch;
+        }
+        if (globalThis[PATCHED] === patchState) delete globalThis[PATCHED];
       }
     };
   },
