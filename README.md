@@ -173,3 +173,20 @@ Phase 2 implemented and verified live on the workstation
   cannot fake shared-server coverage. The installed plugin was restored to
   `main` afterwards; merging this (with auto-install stated at install
   time) is the pending decision.
+- Wrapper variant (same branch, `companion/claude-mem-wrapper.js`): instead
+  of patching global fetch, a wrapper installed *as* `claude-mem.js`
+  imports the backed-up upstream bundle and proxies its `setup`/`server`
+  context, skipping original callbacks for gated sessions. Proven live in
+  an isolated config dir against the real bundle: gated session showed
+  `NO_MEMORY_BLOCK`, blanked search results, and zero worker capture or
+  inject hits; root session passed through fully. Gate-side swap/restore
+  logic is not implemented for this variant yet.
+- Restart findings (live, 2026-12-15): a running OpenCode 2.5.1 server does
+  not hot-load a newly added plugin file, nor a replaced plugin file
+  (copy/touch/new-session probes stayed silent; fresh processes load
+  normally). `paseo daemon restart` likewise does not restart a discovered
+  external `--service` server (pid unchanged; post-restart spawned agent
+  still used wrap fallback). The reliable one-time activation is restarting
+  the OpenCode server that hosts unwrapped sessions (`opencode service
+  restart` for a discovered service; daemon restart when Paseo owns its
+  servers). Until then the wrap fallback keeps semantics intact.
