@@ -23,15 +23,14 @@ import { pathToFileURL } from "node:url";
 // Rollout: GATE_MODE starts at "log-only" (classification only, request
 // unchanged); flip to "enabled" only after live log-only verification.
 //
-// Phase 3 spike (branch spike/companion-no-dedicated-servers): for the
-// opencode provider, a companion OpenCode plugin (companion/, auto-installed
-// into the OpenCode plugins dir on load) suppresses capture in-process on
-// the shared server — verdicts by session id from the loopback listener,
-// backed by the agentId -> sessionId mapping learned from snapshots. While
-// coverage is unproven (companion just installed, no prompt has hot-loaded
-// it yet), the wrap+env fallback above remains in force. No restart is
-// required: servers reload plugins at prompt time (verified live).
-// Non-opencode providers keep wrap+env.
+// For the opencode provider, a companion OpenCode plugin (companion/,
+// auto-installed into the OpenCode plugins dir on load) suppresses capture
+// in-process on the shared server — verdicts by session id from the
+// loopback listener, backed by the agentId -> sessionId mapping learned
+// from snapshots. While coverage is unproven (companion just installed, no
+// prompt has hot-loaded it yet), the wrap+env fallback above remains in
+// force. No restart is required: servers reload plugins at prompt time
+// (verified live). Non-opencode providers keep wrap+env.
 //
 // Verified live on Paseo 0.21.3 (2026-12-15 spike + phase 2):
 // - agent.create.after / agent.turn.* payloads carry agent.parentAgentId
@@ -51,9 +50,9 @@ const PARENT_LABEL = "paseo.parent-agent-id";
 const DISCARD_HOST = "127.0.0.1";
 const DISCARD_PORT = 37999;
 const GATE_MODE: "log-only" | "enabled" = "enabled";
-// Phase 3 spike: OpenCode companion plugin (no dedicated server per gated
-// agent). The gate installs the companion into the OpenCode plugins dir and
-// serves verdicts; while no companion-covered shared server is proven, the
+// OpenCode companion plugin (no dedicated server per gated agent). The
+// gate installs the companion into the OpenCode plugins dir and serves
+// verdicts; while no companion-covered shared server is proven, the
 // wrap+env fallback below remains the enforcement path.
 const COMPANION_FILENAME = "claude-mem-paseo-spawn-filter.js";
 const VERDICT_WAIT_MS = 1_500;

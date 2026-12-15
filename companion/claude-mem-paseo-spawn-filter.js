@@ -1,4 +1,4 @@
-// claude-mem-paseo-spawn-filter companion (OpenCode plugin, spike phase 3).
+// claude-mem-paseo-spawn-filter companion (OpenCode plugin).
 //
 // Loaded by every OpenCode server on the host (installed next to the
 // claude-mem plugin). It does NOT decide anything itself: it asks the Paseo
@@ -23,10 +23,9 @@ const CAPTURE_PATHS = new Set([
   "/api/sessions/observations",
   "/api/sessions/summarize",
 ]);
-// Context fetches carry no session id (cwd only). They are suppressed via
-// AsyncLocalStorage tagging from our prompt/context hooks when gated; the
-// context-hook strip below covers the opposite hook ordering.
-const INJECT_PATHS = new Set(["/api/context/inject", "/api/context/semantic"]);
+// Context fetches carry no session id (cwd only), so they are not
+// fetch-filtered; the context-hook strip/proxy below keeps the memory
+// block out of gated system prompts.
 const MEMORY_CONTEXT_OPEN = "<claude-mem-context>";
 const HELLO_INTERVAL_MS = 15_000;
 const VERDICT_TIMEOUT_MS = 2_500;
@@ -60,14 +59,6 @@ export default {
   async setup(ctx) {
     const originalFetch = globalThis.fetch;
     if (typeof originalFetch !== "function") return async () => {};
-
-    let als = null;
-    try {
-      const { AsyncLocalStorage } = await import("node:async_hooks");
-      als = new AsyncLocalStorage();
-    } catch {
-      als = null;
-    }
 
     function cacheVerdict(sessionID, gated) {
       verdictCache.delete(sessionID);
@@ -155,12 +146,6 @@ export default {
             const sessionID = await sessionIdFromBody(input, init);
             if (sessionID && (await verdictFor(sessionID))) return fakeOk();
           }
-          if (pathname && INJECT_PATHS.has(pathname) && als?.getStore()?.gated) {
-            return new Response("", {
-              status: 200,
-              headers: { "content-type": "text/plain" },
-            });
-          }
         }
       } catch {
         // Never break the host's own fetch: fall through to the original.
@@ -231,9 +216,7 @@ export default {
       // cache hit rather than a loopback round-trip mid-post.
       await register(() =>
         sessionHook("prompt", async (event) => {
-          if (!event?.sessionID) return;
-          const gated = await verdictFor(event.sessionID);
-          als?.enterWith({ sessionID: event.sessionID, gated });
+          if (event?.sessionID) void verdictFor(event.sessionID);
         }),
       );
       // Strip the memory-context block for gated sessions, whichever hook
@@ -241,8 +224,7 @@ export default {
       // After-order: the tagged part is already pushed, remove it.
       // Before-order: wrap the shared system array so a later push of a
       // tagged part (by the claude-mem plugin's own context hook) is
-      // swallowed. Verified live needed: ALS tagging alone did not
-      // propagate across hooks in the real host.
+      // swallowed.
       const isMemoryPart = (part) =>
         part?.type === "text" &&
         typeof part.text === "string" &&
@@ -272,9 +254,7 @@ export default {
       await register(() =>
         sessionHook("context", async (event) => {
           if (!event?.sessionID || !Array.isArray(event.system)) return;
-          const gated = await verdictFor(event.sessionID);
-          als?.enterWith({ sessionID: event.sessionID, gated });
-          if (!gated) return;
+          if (!(await verdictFor(event.sessionID))) return;
           for (let i = event.system.length - 1; i >= 0; i -= 1) {
             if (isMemoryPart(event.system[i])) event.system.splice(i, 1);
           }
