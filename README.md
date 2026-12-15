@@ -29,18 +29,44 @@ lives here, at the Paseo level, provider-agnostic.
   this plugin's concern; the CT 124 filter (`pve-tools`, `claude-mem-filter`) drops
   those centrally for interactive sessions.
 
+## Detaching a spawned agent
+
+Detaching clears the agent's `paseo.parent-agent-id` label; the plugin notices the
+change and treats the agent as a root from its next session open onward.
+
+**Important limitation:** `paseo agent detach` does not reopen an already-running
+provider session. A detached agent that was opened while linked to its parent is
+still running on its dedicated wrapped OpenCode server with
+`CLAUDE_MEM_WORKER_URL` pointing at the discard listener, so claude-mem keeps
+ignoring its turns until that session is reopened. The plugin never forces a
+reload, and earlier discarded turns are not retroactively recorded.
+
+If you detach an agent and want claude-mem to capture it like a user-launched root
+session, reload it once after detaching:
+
+```bash
+paseo agent detach <agent-id>
+paseo agent reload <agent-id>   # restarts the provider session without the gate wrap
+```
+
+Prefer reloading while the agent is idle: `reload` interrupts a running turn. After
+the reload, subsequent turns are captured normally. Background helper agents remain
+dropped even after detach, because their `background` flag is fixed at creation.
+
 ## How (phase 2 design, spike-verified plumbing)
 
 1. The plugin maintains a registry `agentId → {parentAgentId, background}` from
-   `agent.create.after` events, seeded at load via the internal daemon client
-   (`fetchAgents`, the pattern better-paseo uses) since the public
-   `agents.list()` snapshots carry no parent fields.
-2. `agent.open.before` (sync registry lookup; never throws — a throw fails the
-   open): for spawned/background agents, return a launch **wrap** (transparent
-   exec script) plus `env.CLAUDE_MEM_WORKER_URL` pointing at a discard listener the
-   plugin runs on loopback. OpenCode gives wrapped sessions a dedicated server, so
-   the claude-mem plugin inside spawned agents posts to nowhere: not counted, and
-   not memory-fed either. Roots open unwrapped on the shared server, unchanged.
+   lifecycle hooks and `agent_update` events, seeded at first hook via the internal
+   daemon client (`fetchAgents`, the pattern better-paseo uses). Snapshots carry
+   `labels["paseo.parent-agent-id"]` rather than a direct `parentAgentId` field.
+2. `agent.open.before` (never throws — a throw fails the open): uses the open
+   request's current `labels` as the authoritative parent link (with registry and
+   bounded snapshot fallbacks). For spawned/background agents, return a launch
+   **wrap** (transparent exec script) plus `env.CLAUDE_MEM_WORKER_URL` pointing at
+   a discard listener the plugin runs on loopback. OpenCode gives wrapped sessions
+   a dedicated server, so the claude-mem plugin inside spawned agents posts to
+   nowhere: not counted, and not memory-fed either. Roots open unwrapped on the
+   shared server, unchanged.
 3. Fail-open everywhere: unknown classification → unchanged request (counts
    normally). Rollout is log-only first, then enabled, per HANDOFF.md.
 
@@ -80,9 +106,8 @@ for the evidence list). Phase 2 implemented and verified live on the workstation
   from open/turn hooks and an `agent_update` subscription (logs
   `agent.detached`). Verified live: a spawned test child was detached, logged
   `agent.detached`, `paseo agent reload` classified it `root`/`keep`/`unchanged`,
-  and its next turn recorded normally in CT 124. Paseo detach does not reopen an
-  already-running wrapped session, so its existing server keeps the discard env
-  until the session is reopened/reloaded; the plugin does not force a reload.
+  and its next turn recorded normally in CT 124. See "Detaching a spawned agent"
+  for the limitation and the reload step users need to take.
 - Log-only: a spawned test child logged
   `classification:"spawned", decision:"would-gate", action:"log-only"`; a
   CLI-launched root logged `classification:"root", decision:"keep",
