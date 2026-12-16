@@ -4,8 +4,8 @@ import { join } from "node:path";
 const TAG = "[claude-mem-paseo-spawn-filter]";
 export const PLUGIN_ID = "claude-mem-paseo-spawn-filter";
 export const PARENT_LABEL = "paseo.parent-agent-id";
-export const DISCARD_HOST = "127.0.0.1";
-export const DISCARD_PORT = 37999;
+export const GATE_HOST = "127.0.0.1";
+export const GATE_PORT = 37999;
 export const GATE_MODE: "log-only" | "enabled" = "enabled";
 export const HEARTBEAT_TTL_MS = 45_000;
 

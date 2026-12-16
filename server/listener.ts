@@ -2,57 +2,106 @@ import { createServer, type Server } from "node:http";
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
+import type { ClaudeMemSubagentSettings } from "./claude-mem-settings";
 import type { Registry } from "./registry";
-import { DISCARD_HOST, DISCARD_PORT, errorText, log, normalizeId } from "./shared";
+import { GATE_HOST, GATE_PORT, errorText, log, normalizeId } from "./shared";
 
 const VERDICT_WAIT_MS = 1_500;
-
-export type DiscardState = { ready: boolean; hits: number; lastError: string | null };
 
 export type Heartbeat = {
   serverStartEpochMs: number;
   loadEpochMs: number;
   lastSeenAt: number;
   paseoManaged: boolean;
-  discardEnv: boolean;
+  directories: string[];
+  directoryLoadEpochs?: Record<string, number>;
 };
 
-export function createGateListener(options: { registry: Registry; dataDir: string }) {
-  const { registry, dataDir } = options;
+export type VerdictRegistry = Pick<
+  Registry,
+  "findBySessionId" | "findIdBySessionId" | "recentUnmappedCount"
+>;
 
-  // --- Loopback listener: discard sink + companion verdict/hello routes -------
-  // The discard sink serves the wrap+env fallback (OpenCode before the
-  // companion is loaded, and the generic fallback when it applies). The
-  // /gate/* routes serve the OpenCode companion (the only current consumer):
-  // verdicts keyed by OpenCode session id, and heartbeats that prove which
-  // server instances have the companion loaded.
-  const discardState: DiscardState = { ready: false, hits: 0, lastError: null };
+export type Verdict = {
+  gated: boolean;
+  known: boolean;
+  agentId?: string | null;
+  skipObservations?: boolean;
+  skipContext?: boolean;
+};
+
+// Resolve one session verdict from the current registry entry and claude-mem's
+// effective settings. Pure enough for direct tests; reads settings per request
+// so claude-mem settings changes apply without reloading the Paseo plugin.
+export async function resolveVerdict(
+  sessionId: string,
+  options: {
+    registry: VerdictRegistry;
+    readSettings: () => ClaudeMemSubagentSettings;
+    deadlineMs?: number;
+    logVerdict?: boolean;
+  },
+): Promise<Verdict> {
+  const deadline = Date.now() + (options.deadlineMs ?? VERDICT_WAIT_MS);
+  for (;;) {
+    const entry = options.registry.findBySessionId(sessionId);
+    if (entry) {
+      const gated = entry.parentAgentId !== null || entry.background;
+      const settings = options.readSettings();
+      const verdict = {
+        gated,
+        known: true,
+        agentId: options.registry.findIdBySessionId(sessionId),
+        skipObservations: settings?.skipObservations === true,
+        skipContext: settings?.skipContext === true,
+      };
+      if (options.logVerdict !== false) {
+        log("companion.verdict", {
+          sessionId,
+          gated,
+          skipObservations: verdict.skipObservations,
+          skipContext: verdict.skipContext,
+        });
+      }
+      // agentId is stable across session-id changes (reload after detach):
+      // the companion keys buffered suppressed posts by it and flushes them
+      // when capture is allowed again.
+      return verdict;
+    }
+    if (options.registry.recentUnmappedCount() === 0 || Date.now() >= deadline) {
+      return { gated: false, known: false };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 75));
+  }
+}
+
+function normalizeDirectory(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().replace(/\/+$/, "");
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function createGateListener(options: {
+  registry: Registry;
+  dataDir: string;
+  readSettings: () => ClaudeMemSubagentSettings;
+}) {
+  const { registry, dataDir, readSettings } = options;
+
+  // --- Loopback listener: OpenCode companion verdict/hello routes -----------
+  // The /gate/* routes serve the OpenCode companion: verdicts keyed by OpenCode
+  // session id (with the effective claude-mem subagent skip flags), and
+  // heartbeats that prove which server instances/directories have the
+  // companion loaded.
   const heartbeats = new Map<string, Heartbeat>();
-  let discardServer: Server | null = null;
+  let gateServer: Server | null = null;
 
   async function handleVerdict(sessionId: string) {
-    const deadline = Date.now() + VERDICT_WAIT_MS;
-    for (;;) {
-      const entry = registry.findBySessionId(sessionId);
-      if (entry) {
-        const gated = entry.parentAgentId !== null || entry.background;
-        log("companion.verdict", { sessionId, gated });
-        // agentId is stable across session-id changes (reload after
-        // detach): the companion keys buffered suppressed posts by it and
-        // flushes them when the verdict flips to not-gated.
-        return { gated, known: true, agentId: registry.findIdBySessionId(sessionId) };
-      }
-      if (registry.recentUnmappedCount() === 0 || Date.now() >= deadline) {
-        return { gated: false, known: false };
-      }
-      await new Promise((resolve) => setTimeout(resolve, 75));
-    }
+    return resolveVerdict(sessionId, { registry, readSettings });
   }
 
-  // Shared secret for /gate/* routes: the companion reads the same token
-  // file (plugin data dir, 0600, same user). The discard sink itself stays
-  // unauthenticated: wrap-fallback servers post there with no credential
-  // path available, and a fake discard post achieves nothing.
+  // Shared secret for /gate/* routes: the companion reads the same token file
+  // (plugin data dir, 0600, same user).
   function ensureGateToken(dir: string): string {
     const file = join(dir, "gate-token");
     try {
@@ -84,19 +133,23 @@ export function createGateListener(options: { registry: Registry; dataDir: strin
 
   async function handleGateRequest(req: any, res: any) {
     try {
-      const url = new URL(req.url ?? "/", `http://${DISCARD_HOST}:${DISCARD_PORT}`);
-      if (url.pathname.startsWith("/gate/")) {
-        const presented = req.headers?.["x-gate-token"];
-        const presentedBuf = typeof presented === "string" ? Buffer.from(presented) : null;
-        const valid =
-          presentedBuf !== null &&
-          presentedBuf.length === gateTokenBuf.length &&
-          timingSafeEqual(presentedBuf, gateTokenBuf);
-        if (!valid) {
-          res.writeHead(403, { "Content-Type": "application/json" });
-          res.end("{}");
-          return;
-        }
+      const url = new URL(req.url ?? "/", `http://${GATE_HOST}:${GATE_PORT}`);
+      if (!url.pathname.startsWith("/gate/")) {
+        req.resume();
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      const presented = req.headers?.["x-gate-token"];
+      const presentedBuf = typeof presented === "string" ? Buffer.from(presented) : null;
+      const valid =
+        presentedBuf !== null &&
+        presentedBuf.length === gateTokenBuf.length &&
+        timingSafeEqual(presentedBuf, gateTokenBuf);
+      if (!valid) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end("{}");
+        return;
       }
       if (url.pathname === "/gate/verdict") {
         const verdict = await handleVerdict(url.searchParams.get("sessionId") ?? "");
@@ -120,6 +173,38 @@ export function createGateListener(options: { registry: Registry; dataDir: strin
           >;
           const instanceId = normalizeId(body.instanceId);
           const serverStart = body.serverStartEpochMs;
+          const directories = Array.isArray(body.directories)
+            ? [
+                ...new Set(
+                  body.directories
+                    .map((value) => normalizeDirectory(value))
+                    .filter((value): value is string => value !== null),
+                ),
+              ].slice(0, 64)
+            : [];
+          const directoryLoadEpochs: Record<string, number> = {};
+          if (
+            body.directoryLoadEpochs &&
+            typeof body.directoryLoadEpochs === "object" &&
+            !Array.isArray(body.directoryLoadEpochs)
+          ) {
+            let count = 0;
+            for (const [directory, epoch] of Object.entries(
+              body.directoryLoadEpochs as Record<string, unknown>,
+            )) {
+              if (count >= 64) break;
+              const normalized = normalizeDirectory(directory);
+              if (
+                normalized &&
+                directories.includes(normalized) &&
+                typeof epoch === "number" &&
+                Number.isFinite(epoch)
+              ) {
+                directoryLoadEpochs[normalized] = epoch;
+                count += 1;
+              }
+            }
+          }
           if (instanceId && typeof serverStart === "number" && Number.isFinite(serverStart)) {
             heartbeats.set(instanceId, {
               serverStartEpochMs: serverStart,
@@ -129,7 +214,8 @@ export function createGateListener(options: { registry: Registry; dataDir: strin
                   : serverStart,
               lastSeenAt: Date.now(),
               paseoManaged: body.paseoManaged === true,
-              discardEnv: body.discardEnv === true,
+              directories,
+              directoryLoadEpochs,
             });
           }
         } catch {
@@ -140,11 +226,7 @@ export function createGateListener(options: { registry: Registry; dataDir: strin
         return;
       }
       req.resume();
-      discardState.hits += 1;
-      if (discardState.hits <= 20 || discardState.hits % 100 === 0) {
-        log("discard.hit", { method: req.method ?? null, path: req.url ?? null, hits: discardState.hits });
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
+      res.writeHead(404, { "Content-Type": "application/json" });
       res.end("{}");
     } catch {
       try {
@@ -156,74 +238,66 @@ export function createGateListener(options: { registry: Registry; dataDir: strin
   }
 
   // Single-shot bind is not enough: a reload race (EADDRINUSE) would
-  // silently disable the whole filter for this instance's life. Retry
+  // silently disable companion verdicts for this instance's life. Retry
   // with backoff until disposed; a fresh server object per attempt.
-  let discardDisposed = false;
-  let discardRetryTimer: NodeJS.Timeout | null = null;
-  let discardAttempts = 0;
+  let gateDisposed = false;
+  let gateRetryTimer: NodeJS.Timeout | null = null;
+  let gateAttempts = 0;
 
-  function scheduleDiscardRetry() {
-    if (discardDisposed) return;
-    const wait = Math.min(500 * 2 ** discardAttempts, 5_000);
-    discardAttempts += 1;
-    discardRetryTimer = setTimeout(startDiscardListener, wait);
-    discardRetryTimer.unref?.();
+  function scheduleGateRetry() {
+    if (gateDisposed) return;
+    const wait = Math.min(500 * 2 ** gateAttempts, 5_000);
+    gateAttempts += 1;
+    gateRetryTimer = setTimeout(startGateListener, wait);
+    gateRetryTimer.unref?.();
   }
 
-  function startDiscardListener() {
-    if (discardDisposed) return;
-    discardServer = createServer((req, res) => {
+  function startGateListener() {
+    if (gateDisposed) return;
+    gateServer = createServer((req, res) => {
       void handleGateRequest(req, res);
     });
-    discardServer.on("error", (error) => {
-      discardState.ready = false;
-      discardState.lastError = errorText(error);
-      log("discard.error", {
-        host: DISCARD_HOST,
-        port: DISCARD_PORT,
-        attempt: discardAttempts,
-        error: discardState.lastError,
+    gateServer.on("error", (error) => {
+      log("gate.error", {
+        host: GATE_HOST,
+        port: GATE_PORT,
+        attempt: gateAttempts,
+        error: errorText(error),
       });
       // Close the failed server before retrying so a post-listen error
       // cannot leave a competing socket bound to the same port.
       try {
-        discardServer?.close(() => {});
+        gateServer?.close(() => {});
       } catch {
         // Already closed.
       }
-      scheduleDiscardRetry();
+      scheduleGateRetry();
     });
-    discardServer.listen(DISCARD_PORT, DISCARD_HOST, () => {
-      discardAttempts = 0;
-      discardState.ready = true;
-      log("discard.listening", { url: `http://${DISCARD_HOST}:${DISCARD_PORT}` });
+    gateServer.listen(GATE_PORT, GATE_HOST, () => {
+      gateAttempts = 0;
+      log("gate.listening", { url: `http://${GATE_HOST}:${GATE_PORT}` });
     });
   }
 
   function start() {
     try {
-      startDiscardListener();
+      startGateListener();
     } catch (error) {
-      discardState.lastError = errorText(error);
-      log("discard.error", { host: DISCARD_HOST, port: DISCARD_PORT, error: discardState.lastError });
-      scheduleDiscardRetry();
+      log("gate.error", { host: GATE_HOST, port: GATE_PORT, error: errorText(error) });
+      scheduleGateRetry();
     }
   }
 
-  function isListening(): boolean {
-    return discardState.ready && Boolean(discardServer);
-  }
-
   async function dispose() {
-    discardDisposed = true;
-    if (discardRetryTimer) clearTimeout(discardRetryTimer);
+    gateDisposed = true;
+    if (gateRetryTimer) clearTimeout(gateRetryTimer);
     try {
-      (discardServer as any)?.closeAllConnections?.();
+      (gateServer as any)?.closeAllConnections?.();
       await new Promise<void>((resolve) => {
-        if (!discardServer) return resolve();
+        if (!gateServer) return resolve();
         const timer = setTimeout(resolve, 2_000);
         try {
-          discardServer.close(() => {
+          gateServer.close(() => {
             clearTimeout(timer);
             resolve();
           });
@@ -233,11 +307,11 @@ export function createGateListener(options: { registry: Registry; dataDir: strin
         }
       });
     } catch (error) {
-      log("discard.close_failed", { error: errorText(error) });
+      log("gate.close_failed", { error: errorText(error) });
     }
   }
 
-  return { discardState, heartbeats, start, isListening, dispose };
+  return { heartbeats, start, dispose };
 }
 
 export type GateListener = ReturnType<typeof createGateListener>;

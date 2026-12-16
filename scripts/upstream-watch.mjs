@@ -31,7 +31,7 @@ const NPM_PACKAGES = {
   opencode: "@opencode/plugin",
   claudeMem: "claude-mem",
 };
-const PACKAGE_VERSION = "0.1.1";
+const PACKAGE_VERSION = "0.2.0";
 const PACKAGE_PASEO_RANGE = ">=0.21.3 <0.22.0";
 const DEFAULT_GITHUB_API_URL = "https://api.github.com";
 
@@ -49,14 +49,14 @@ export const CONTRACT_KEYWORDS = Object.freeze([
       /\b(?:plugin|provider|extension|sdk|hook)s?\s+(?:api|contract|protocol|manifest|lifecycle|interface|version|versions)\b/i,
   },
   {
-    name: "wrap-contract",
+    name: "provenance-contract",
     pattern:
-      /\b(?:launchWrap|launch[- ]wrap|parentAgentId|parent[- ]agent[- ]id|agent\.open\.before)\b/i,
+      /\b(?:parentAgentId|parent[- ]agent[- ]id|agent\.open\.before|agent\.create\.after|agent\.turn\.(?:before|after))\b/i,
   },
   {
     name: "claude-mem-contract",
     pattern:
-      /\bclaude[-_]?mem\b[^\n]{0,100}\b(?:worker|api|endpoint|url|plugin|hook|context|inject|memory-context|settings|port|protocol|breaking|deprecat|compatib)/i,
+      /\bclaude[-_]?mem\b[^\n]{0,100}\b(?:worker|api|endpoint|url|plugin|hook|context|inject|memory-context|settings|subagent|skip|port|protocol|breaking|deprecat|compatib)/i,
   },
   {
     name: "opencode-contract",
@@ -66,7 +66,7 @@ export const CONTRACT_KEYWORDS = Object.freeze([
   {
     name: "capture-contract",
     pattern:
-      /\b(?:CLAUDE_MEM_(?:WORKER_URL|WORKER_PORT|PASEO_GATE_URL)|memory-context|api\/sessions\/(?:init|observations|summarize)|context[- ]inject|memory\s+injection)\b/i,
+      /\b(?:CLAUDE_MEM_(?:WORKER_URL|WORKER_PORT|PASEO_GATE_URL|SKIP_SUBAGENT_OBSERVATIONS|SKIP_SUBAGENT_CONTEXT|SKIP_AGENT_TYPES|DATA_DIR)|memory-context|api\/sessions\/(?:init|observations|summarize)|context[- ]inject|memory\s+injection|subagent\s+(?:context|observation)|skip\s+subagent)\b/i,
   },
 ]);
 

@@ -143,8 +143,10 @@ describe("upstream-watch pure helpers", () => {
     assert.deepEqual(findContractKeywordMatches("This release has breaking changes"), ["breaking"]);
     assert.ok(findContractKeywordMatches("Deprecated the old hook API").includes("deprecation"));
     assert.ok(findContractKeywordMatches("Added plugin manifest validation").includes("plugin-contract"));
-    assert.ok(findContractKeywordMatches("Supports launchWrap for providers").includes("wrap-contract"));
-    assert.ok(findContractKeywordMatches("Uses parentAgentId for provenance").includes("wrap-contract"));
+    assert.ok(
+      findContractKeywordMatches("Uses parentAgentId for provenance").includes("provenance-contract"),
+    );
+    assert.deepEqual(findContractKeywordMatches("Supports launchWrap for providers"), []);
     assert.ok(
       findContractKeywordMatches("claude-mem worker URL changed").includes("claude-mem-contract"),
     );
@@ -158,6 +160,16 @@ describe("upstream-watch pure helpers", () => {
         "capture-contract",
       ),
     );
+    assert.ok(
+      findContractKeywordMatches("OpenCode now honors CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS").includes(
+        "capture-contract",
+      ),
+    );
+    assert.ok(
+      findContractKeywordMatches("Renamed CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT and subagent context settings").includes(
+        "capture-contract",
+      ),
+    );
 
     for (const routine of [
       "Fixed a crash in the settings dialog",
@@ -165,7 +177,6 @@ describe("upstream-watch pure helpers", () => {
       "Added a new button to the toolbar",
       "Fixed workers that would not start on Windows",
       "Stopping the daemon and breaking transcript persistence",
-      "OpenCode now honors CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS",
       "Updated dependencies and polish",
     ]) {
       assert.deepEqual(findContractKeywordMatches(routine), [], routine);

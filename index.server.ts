@@ -1,5 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createAgentController } from "./server/agents";
+import { readClaudeMemSubagentSettings } from "./server/claude-mem-settings";
 import { createGateListener } from "./server/listener";
 import { createNotifier } from "./server/notifications";
 import { createPluginDirectory } from "./server/plugin-dir";
@@ -7,43 +8,29 @@ import { createProviderRegistry } from "./server/providers";
 import { createRegistry } from "./server/registry";
 import { errorText, log, pluginDataDir, short } from "./server/shared";
 
-// claude-mem Paseo gate — phase 2.
+// claude-mem Paseo extension — OpenCode only.
 //
-// Supported provider: OpenCode only. Other Paseo providers are unsupported and
-// not live-tested; they open unchanged/fail open unless the generic launchWrap
-// fallback happens to apply. This plugin is the Paseo-side equivalent
-// enforcement for a claude-mem configuration that sets
-// CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true; it does not read that flag at runtime.
-// The provider adapter layout under server/providers/ is an internal seam; only
-// OpenCode is implemented and registered now.
+// The Paseo plugin has no settings of its own: it follows the claude-mem
+// OpenCode plugin's settings (CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS and
+// CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT, read from claude-mem's settings.json with
+// the same defaults/precedence as claude-mem). It supplies the missing Paseo
+// provenance so those claude-mem subagent skip settings also cover Paseo
+// agents spawned by another agent or launched as background helpers, while
+// user-launched roots and sessions outside Paseo stay unchanged.
 //
-// Goal: stop Paseo agents that were *spawned by another agent*
-// (or background helpers) from being counted by claude-mem, while keeping
-// agents the user launched themselves and interactive OpenCode sessions.
+// Mechanism: `agent.open.before` classifies the open and returns it unchanged.
+// The OpenCode companion (companion/, auto-installed into the OpenCode plugins
+// dir on load) queries this plugin's loopback listener for a per-session
+// verdict (classification + claude-mem skip flags) and enforces capture and
+// context suppression in-process on the shared server. If the companion is not
+// loaded, traffic fails open (normal count) and the user is notified.
 //
-// Mechanism: `agent.open.before` returns a launch wrap + env
-// (CLAUDE_MEM_WORKER_URL -> a loopback discard listener this plugin runs) for
-// gated opens. OpenCode starts a dedicated server for wrapped sessions whose
-// process env carries that URL, so the claude-mem client inside prefers the
-// discard listener over its settings.json worker URL: capture succeeds
-// silently (200 {}) and nothing reaches CT 124.
+// Other Paseo providers are unsupported and intentionally untouched: their
+// opens are returned unchanged. The provider layout under server/providers/ is
+// an internal seam; only OpenCode is implemented and registered.
 //
 // Rollout: GATE_MODE starts at "log-only" (classification only, request
 // unchanged); flip to "enabled" only after live log-only verification.
-//
-// For the opencode provider, a companion OpenCode plugin (companion/,
-// auto-installed into the OpenCode plugins dir on load) suppresses capture
-// in-process on the shared server — verdicts by session id from the
-// loopback listener, backed by the agentId -> sessionId mapping learned
-// from snapshots. While coverage is unproven (companion just installed, no
-// prompt has hot-loaded it yet), the wrap+env fallback above remains in
-// force. Tested on Paseo 0.21.3 / OpenCode 2.5.1: servers reload plugins at
-// prompt time without a restart; upstream does not promise restart-free
-// loading and OpenCode docs note unwatched local dependencies may need a
-// restart. Unsupported non-OpenCode providers are not claimed supported; the
-// generic wrap+env fallback only applies when launchWrap support is confirmed
-// and the provider's claude-mem client honors the env URL, otherwise opens
-// fail open unchanged.
 //
 // Verified live on Paseo 0.21.3 (2026-12-15 spike + phases 2-3):
 // - agent.create.after / agent.turn.* payloads carry agent.parentAgentId
@@ -54,16 +41,15 @@ import { errorText, log, pluginDataDir, short } from "./server/shared";
 // - Seeding uses the internal DaemonClient (feature-detected, like
 //   better-paseo) because public snapshots lack the direct parentAgentId
 //   field; snapshots do carry labels["paseo.parent-agent-id"].
-// - opencode provider supports launchWrap; a wrapped session gets a dedicated
-//   server started with the final hook env.
 
 export default function contribute(server: PluginServerContext) {
   const dataDir = pluginDataDir();
   const registry = createRegistry(dataDir);
 
   const notifier = createNotifier(server);
+  const readSettings = () => readClaudeMemSubagentSettings();
 
-  const listener = createGateListener({ registry, dataDir });
+  const listener = createGateListener({ registry, dataDir, readSettings });
   listener.start();
 
   const pluginDir = createPluginDirectory();
@@ -77,9 +63,7 @@ export default function contribute(server: PluginServerContext) {
   const agents = createAgentController({
     registry,
     notifier,
-    discardState: listener.discardState,
-    isDiscardListening: listener.isListening,
-    pluginDir,
+    readSettings,
     providers,
   });
 

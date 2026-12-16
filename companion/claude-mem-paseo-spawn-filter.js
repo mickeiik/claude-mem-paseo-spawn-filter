@@ -3,16 +3,24 @@
 // Loaded by every OpenCode server on the host (installed next to the
 // claude-mem plugin). It does NOT decide anything itself: it asks the Paseo
 // plugin's loopback verdict endpoint whether a session belongs to a Paseo
-// agent spawned by another agent (or a background helper). For gated
-// sessions it makes the claude-mem plugin's capture succeed silently
-// (fake 200 {}) and strips injected memory-context blocks from system
-// prompts and user messages, so nothing reaches the worker and no memory
-// is fed back — the same semantics the
-// launch-wrap discard path provides, without a dedicated server per agent.
-// Suppressed posts are buffered (bounded, per agent): if the verdict flips
-// to not-gated (detach + reload), the buffer flushes to the worker in
-// order, so the gated first turn is not lost. A buffer that never flips
-// expires silently, exactly like discarding.
+// agent spawned by another agent (or a background helper) and which claude-mem
+// subagent skip settings are enabled. The Paseo plugin has no settings of its
+// own; it follows claude-mem's settings.
+//
+// For sessions with gated=true:
+// - skipObservations=true: make claude-mem's capture succeed silently
+//   (fake 200 {}) and buffer the suppressed posts per agent.
+// - skipContext=true: strip injected memory-context blocks from system
+//   prompts and user messages.
+// - skipObservations=false: capture passes through untouched.
+// - skipContext=false: context injection passes through untouched.
+// Memory tools are not disabled here; that matches claude-mem's skipContext
+// behavior.
+//
+// Suppressed posts are buffered (bounded, per agent): if capture is allowed
+// again (detach + reload, or skipObservations turned off), the buffer flushes
+// to the worker in order, so the suppressed first turn is not lost. A buffer
+// that never flushes expires silently.
 //
 // Fail-open everywhere: gate unreachable, verdict unknown, or any error
 // means traffic passes through untouched (counted normally).
@@ -25,7 +33,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const COMPANION_VERSION = 1;
+const COMPANION_VERSION = 3;
 const PLUGIN_ID = "claude-mem-paseo-spawn-filter";
 const DEFAULT_GATE_BASE = "http://127.0.0.1:37999";
 const CAPTURE_PATHS = new Set([
@@ -59,7 +67,8 @@ const BUFFER_MAX_POSTS = 500;
 const BUFFER_MAX_BYTES = 5_000_000;
 const BUFFER_TTL_MS = 600_000;
 const MAX_VERDICT_CACHE = 1000;
-const PATCHED = Symbol.for("claude-mem-paseo-spawn-filter:fetch-patched");
+const PATCHED = Symbol.for("claude-mem-paseo-spawn-filter:fetch-patched:v3");
+const LEGACY_PATCHED = Symbol.for("claude-mem-paseo-spawn-filter:fetch-patched");
 
 function gateBase() {
   const fromEnv = typeof process !== "undefined" ? process?.env?.CLAUDE_MEM_PASEO_GATE_URL : undefined;
@@ -98,28 +107,92 @@ function paseoManagedServer() {
   return /paseo-[0-9a-f]+\.mjs/.test(configContent);
 }
 
-const verdictCache = new Map(); // sessionID -> { gated, expiresAt, agentId }
-const verdictInflight = new Map(); // sessionID -> Promise<verdict state>
-// Suppressed capture posts buffered per agent (agentId from the gate
-// verdict, falling back to sessionID): survives session-id changes across
-// detach+reload, flushed when the verdict flips to known not-gated.
-// key -> { posts: [{url, body}], bytes, expiresAt }
-const suppressedBuffers = new Map();
-const flushInflight = new Map(); // buffer key -> Promise<void> (serialize per agent)
+function companionDirectory(ctx) {
+  const raw = ctx?.location?.directory ?? ctx?.directory;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}
+
+function headerRecord(headers) {
+  const out = {};
+  if (!headers) return out;
+  try {
+    if (typeof headers.forEach === "function" && !Array.isArray(headers)) {
+      headers.forEach((value, key) => {
+        if (typeof value === "string") out[String(key).toLowerCase()] = value;
+      });
+      return out;
+    }
+    if (Array.isArray(headers)) {
+      for (const pair of headers) {
+        if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string") {
+          out[pair[0].toLowerCase()] = pair[1];
+        }
+      }
+      return out;
+    }
+    if (typeof headers === "object") {
+      for (const [key, value] of Object.entries(headers)) {
+        if (typeof value === "string") out[key.toLowerCase()] = value;
+      }
+    }
+  } catch {
+    // Ignore malformed header collections; replay with the default headers.
+  }
+  return out;
+}
+
+// OpenCode can evaluate a plugin file once per hosted location while sharing
+// one process and one global fetch patch. Keep verdict caches and suppressed
+// buffers process-wide so hooks from one plugin instance and interception from
+// the patched fetch see the same state.
+const SHARED_STATE = Symbol.for("claude-mem-paseo-spawn-filter:state:v3");
+function sharedState() {
+  if (!globalThis[SHARED_STATE]) {
+    globalThis[SHARED_STATE] = {
+      // sessionID -> { gated, known, skipObservations, skipContext, expiresAt, agentId }
+      verdictCache: new Map(),
+      verdictInflight: new Map(), // sessionID -> Promise<verdict state>
+      // Suppressed capture posts buffered per agent (agentId from the gate
+      // verdict, falling back to sessionID): survives session-id changes across
+      // detach+reload, flushed when capture is allowed again (not gated, or
+      // skipObservations turned off).
+      // key -> { posts: [{url, body, headers}], bytes, expiresAt }
+      suppressedBuffers: new Map(),
+      flushInflight: new Map(), // buffer key -> Promise<void> (serialize per agent)
+    };
+  }
+  return globalThis[SHARED_STATE];
+}
+const shared = sharedState();
+const verdictCache = shared.verdictCache;
+const verdictInflight = shared.verdictInflight;
+const suppressedBuffers = shared.suppressedBuffers;
+const flushInflight = shared.flushInflight;
 
 export default {
   id: "claude-mem-paseo-spawn-filter",
   async setup(ctx) {
-    const originalFetch = globalThis.fetch;
+    const currentPatch = globalThis[PATCHED];
+    const legacyPatch = globalThis[LEGACY_PATCHED];
+    const basePatch =
+      currentPatch && typeof currentPatch === "object" && "originalFetch" in currentPatch
+        ? currentPatch
+        : legacyPatch && typeof legacyPatch === "object" && "originalFetch" in legacyPatch
+          ? legacyPatch
+          : null;
+    const originalFetch = basePatch?.originalFetch ?? globalThis.fetch;
     if (typeof originalFetch !== "function") return async () => {};
 
-    function cacheVerdict(sessionID, gated, agentId = null, known = true) {
+    function cacheVerdict(sessionID, state) {
+      const known = state.known === true;
       verdictCache.delete(sessionID);
       verdictCache.set(sessionID, {
-        gated,
+        gated: state.gated === true,
         known,
+        skipObservations: state.skipObservations === true,
+        skipContext: state.skipContext === true,
         expiresAt: Date.now() + (known ? VERDICT_CACHE_TTL_MS : UNKNOWN_VERDICT_TTL_MS),
-        agentId,
+        agentId: typeof state.agentId === "string" ? state.agentId : null,
       });
       while (verdictCache.size > MAX_VERDICT_CACHE) {
         const oldest = verdictCache.keys().next().value;
@@ -128,7 +201,7 @@ export default {
       }
     }
 
-    function bufferPost(key, url, body) {
+    function bufferPost(key, url, body, headers) {
       if (typeof body !== "string" || !body) return;
       const now = Date.now();
       let entry = suppressedBuffers.get(key);
@@ -143,7 +216,7 @@ export default {
         entry = { posts: [], bytes: 0, expiresAt: now + BUFFER_TTL_MS };
         suppressedBuffers.set(key, entry);
       }
-      entry.posts.push({ url, body });
+      entry.posts.push({ url, body, headers: headers ?? {} });
       entry.bytes += body.length;
     }
 
@@ -158,9 +231,11 @@ export default {
           const post = entry.posts[0];
           try {
             const remaining = FLUSH_DEADLINE_MS - (Date.now() - startedAt);
+            const headers = { ...(post.headers ?? {}) };
+            if (!headers["content-type"]) headers["content-type"] = "application/json";
             const response = await originalFetch(post.url, {
               method: "POST",
-              headers: { "content-type": "application/json" },
+              headers,
               body: post.body,
               signal: abortAfter(Math.max(250, Math.min(2_000, remaining))),
             });
@@ -191,12 +266,20 @@ export default {
       return {
         gated: data?.gated === true,
         known: data?.known === true,
+        skipObservations: data?.skipObservations === true,
+        skipContext: data?.skipContext === true,
         agentId: typeof data?.agentId === "string" ? data.agentId : null,
       };
     }
 
     async function verdictState(sessionID, forceRefresh = false) {
-      const unknown = { gated: false, known: false, agentId: null };
+      const unknown = {
+        gated: false,
+        known: false,
+        skipObservations: false,
+        skipContext: false,
+        agentId: null,
+      };
       if (typeof sessionID !== "string" || !sessionID) return unknown;
       // Join an in-flight refresh (e.g. from the prompt hook) instead of
       // answering from a stale cache entry: the pending result is fresher
@@ -206,25 +289,33 @@ export default {
       const cached = verdictCache.get(sessionID);
       if (cached && !forceRefresh) {
         if (cached.expiresAt > Date.now()) {
-          return { gated: cached.gated, known: cached.known === true, agentId: cached.agentId ?? null };
+          return {
+            gated: cached.gated,
+            known: cached.known === true,
+            skipObservations: cached.skipObservations === true,
+            skipContext: cached.skipContext === true,
+            agentId: cached.agentId ?? null,
+          };
         }
         verdictCache.delete(sessionID);
       }
       const request = (async () => {
         try {
-          const { gated, known, agentId } = await fetchVerdict(sessionID);
-          // A known flip to not-gated (detach) flushes buffered suppressed
-          // posts for this agent BEFORE the caller proceeds, so the worker
-          // row exists before this turn's own posts. Transport errors and
-          // unknown answers never flush.
-          if (known && !gated && agentId) await flushBuffer(agentId);
+          const verdict = await fetchVerdict(sessionID);
+          const { gated, known, agentId, skipObservations } = verdict;
+          // A known verdict where capture is allowed again (detach, or
+          // skipObservations turned off) flushes buffered suppressed posts for
+          // this agent BEFORE the caller proceeds, so the worker row exists
+          // before this turn's own posts. Transport errors and unknown
+          // answers never flush.
+          if (known && agentId && (!gated || !skipObservations)) await flushBuffer(agentId);
           // Unknown answers are cached only briefly (mapping may land
           // moments later); known answers use the full TTL. Transport
           // errors are NOT cached and evict any stale entry: a later post
           // retries once the gate is back, and disabling the gate
           // restores capture within one TTL window.
-          cacheVerdict(sessionID, gated, agentId, known);
-          return { gated, known, agentId };
+          cacheVerdict(sessionID, verdict);
+          return verdict;
         } catch {
           verdictCache.delete(sessionID);
           return unknown;
@@ -234,10 +325,6 @@ export default {
       })();
       verdictInflight.set(sessionID, request);
       return request;
-    }
-
-    async function verdictFor(sessionID, forceRefresh = false) {
-      return (await verdictState(sessionID, forceRefresh)).gated;
     }
 
     function fakeOk() {
@@ -285,12 +372,14 @@ export default {
             const { sessionID, text } = await sessionIdAndBody(input, init);
             if (sessionID) {
               const state = await verdictState(sessionID);
-              if (state.gated) {
-                bufferPost(state.agentId ?? sessionID, rawUrl, text);
+              if (state.gated && state.skipObservations) {
+                const requestHeaders =
+                  init?.headers ?? (input && typeof input === "object" ? input.headers : null);
+                bufferPost(state.agentId ?? sessionID, rawUrl, text, headerRecord(requestHeaders));
                 return fakeOk();
               }
-              // Not gated: verdictState already flushed any buffered
-              // suppressed posts for this agent on a known flip.
+              // Capture allowed (not gated, or skipObservations off):
+              // verdictState already flushed any buffered suppressed posts.
             }
           }
         }
@@ -302,78 +391,115 @@ export default {
 
     // Refcounted single patch owner: a second setup without dispose of
     // the first (host-dependent) shares the first patch; only the last
-    // cleanup restores the original fetch.
+    // cleanup restores the original fetch. A versioned symbol prevents a
+    // pre-0.2.0 fetch patch from staying authoritative during hot reload;
+    // when migrating, wrap the true original fetch and replace the legacy
+    // patch in place.
     let patchState = globalThis[PATCHED];
-    if (patchState && typeof patchState === "object" && "patchedFetch" in patchState) {
+    if (
+      patchState &&
+      typeof patchState === "object" &&
+      "patchedFetch" in patchState &&
+      globalThis.fetch === patchState.patchedFetch
+    ) {
       patchState.refs += 1;
     } else {
       patchState = { originalFetch, patchedFetch, refs: 1 };
       globalThis[PATCHED] = patchState;
       globalThis.fetch = patchedFetch;
     }
+    if (globalThis[LEGACY_PATCHED]) delete globalThis[LEGACY_PATCHED];
 
-    // Heartbeat: tell the gate this server instance loaded the companion,
-    // and when the server process started. The gate uses the live set of
-    // heartbeats to decide whether the shared server is companion-covered.
-    // One heartbeat owner per process: a second setup without dispose of
-    // the first (host-dependent) must not spawn a duplicate timer with a
-    // stale load time. The first setup's cleanup remains authoritative.
-    const HEARTBEAT_STATE = Symbol.for("claude-mem-paseo-spawn-filter:heartbeat");
+    // Heartbeat: tell the gate which locations in this process loaded the
+    // companion and when each one loaded. One heartbeat owner per process is
+    // shared by per-location plugin instances; per-directory reference counts
+    // and load epochs mean each setup refreshes its directory's load time and
+    // each cleanup removes only its own directory. The gate uses heartbeats to
+    // decide whether the shared server is companion-covered for a location.
+    const HEARTBEAT_STATE = Symbol.for("claude-mem-paseo-spawn-filter:heartbeat:v4");
+    const setupDirectory = companionDirectory(ctx);
+    const setupLoadEpochMs = Date.now();
     let stopHeartbeat = () => {};
-    if (!globalThis[HEARTBEAT_STATE]) {
-      const instanceId = `${Date.now()}-${process?.pid ?? 0}-${Math.random().toString(36).slice(2)}`;
-      const uptimeMs = Math.round((process?.uptime?.() ?? 0) * 1000);
-      const serverStartEpochMs = Date.now() - uptimeMs;
-      // When this plugin instance loaded. Hot reload at prompt time re-runs
-      // setup in an old server process, so coverage must key on load time,
-      // not process start.
-      const loadEpochMs = Date.now();
-      async function sendHello() {
-      try {
-        await originalFetch(`${gateBase()}/gate/hello`, {
-          method: "POST",
-          headers: { "content-type": "application/json", ...(gateHeaders() ?? {}) },
-          body: JSON.stringify({
-            instanceId,
-            serverStartEpochMs,
-            loadEpochMs,
-            paseoManaged: paseoManagedServer(),
-            // A companion inside a wrap-fallback dedicated server inherits
-            // CLAUDE_MEM_WORKER_URL=<discard> from the launch env; the
-            // shared server never has it. The gate uses this to avoid
-            // mistaking a dedicated instance's heartbeat for shared-server
-            // coverage.
-            discardEnv: (process?.env?.CLAUDE_MEM_WORKER_URL ?? "").startsWith(gateBase()),
-            version: COMPANION_VERSION,
-            pid: process?.pid ?? null,
-          }),
-          signal: abortAfter(2_000),
-        });
-      } catch {
-        // Gate down: stay silent, fail open.
+    {
+      let heartbeatState = globalThis[HEARTBEAT_STATE];
+      if (!heartbeatState) {
+        const instanceId = `${Date.now()}-${process?.pid ?? 0}-${Math.random().toString(36).slice(2)}`;
+        const uptimeMs = Math.round((process?.uptime?.() ?? 0) * 1000);
+        const serverStartEpochMs = Date.now() - uptimeMs;
+        const state = {
+          timer: null,
+          refs: 0,
+          directoryRefs: new Map(),
+          directoryLoadEpochs: new Map(),
+          latestLoadEpochMs: setupLoadEpochMs,
+          sendHello: null,
+        };
+        state.sendHello = async () => {
+          try {
+            const directories = Array.from(state.directoryLoadEpochs.keys()).slice(0, 64);
+            const directoryLoadEpochs = {};
+            for (const directory of directories) {
+              directoryLoadEpochs[directory] =
+                state.directoryLoadEpochs.get(directory) ?? state.latestLoadEpochMs;
+            }
+            await originalFetch(`${gateBase()}/gate/hello`, {
+              method: "POST",
+              headers: { "content-type": "application/json", ...(gateHeaders() ?? {}) },
+              body: JSON.stringify({
+                instanceId,
+                serverStartEpochMs,
+                loadEpochMs: state.latestLoadEpochMs,
+                paseoManaged: paseoManagedServer(),
+                directories,
+                directoryLoadEpochs,
+                version: COMPANION_VERSION,
+                pid: process?.pid ?? null,
+              }),
+              signal: abortAfter(2_000),
+            });
+          } catch {
+            // Gate down: stay silent, fail open.
+          }
+        };
+        const helloTimer = setInterval(() => void state.sendHello(), HELLO_INTERVAL_MS);
+        helloTimer.unref?.();
+        state.timer = helloTimer;
+        globalThis[HEARTBEAT_STATE] = state;
+        heartbeatState = state;
       }
-    }
-      void sendHello();
-      const helloTimer = setInterval(() => void sendHello(), HELLO_INTERVAL_MS);
-      helloTimer.unref?.();
-      const heartbeatState = { timer: helloTimer, refs: 1 };
-      globalThis[HEARTBEAT_STATE] = heartbeatState;
-      stopHeartbeat = () => {
-        heartbeatState.refs -= 1;
-        if (heartbeatState.refs <= 0) {
-          clearInterval(helloTimer);
-          if (globalThis[HEARTBEAT_STATE] === heartbeatState) delete globalThis[HEARTBEAT_STATE];
-        }
-      };
-    } else {
-      const existingState = globalThis[HEARTBEAT_STATE];
+      const existingState = heartbeatState;
       existingState.refs += 1;
+      if (setupDirectory) {
+        existingState.directoryRefs.set(
+          setupDirectory,
+          (existingState.directoryRefs.get(setupDirectory) ?? 0) + 1,
+        );
+        existingState.directoryLoadEpochs.set(setupDirectory, setupLoadEpochMs);
+      }
+      existingState.latestLoadEpochMs = Math.max(
+        existingState.latestLoadEpochMs ?? 0,
+        setupLoadEpochMs,
+      );
+      void existingState.sendHello?.();
+      let stopped = false;
       stopHeartbeat = () => {
+        if (stopped) return;
+        stopped = true;
+        if (setupDirectory) {
+          const remaining = (existingState.directoryRefs.get(setupDirectory) ?? 0) - 1;
+          if (remaining > 0) {
+            existingState.directoryRefs.set(setupDirectory, remaining);
+          } else {
+            existingState.directoryRefs.delete(setupDirectory);
+            existingState.directoryLoadEpochs.delete(setupDirectory);
+          }
+        }
         existingState.refs -= 1;
         if (existingState.refs <= 0) {
           clearInterval(existingState.timer);
           if (globalThis[HEARTBEAT_STATE] === existingState) delete globalThis[HEARTBEAT_STATE];
         }
+        void existingState.sendHello?.();
       };
     }
 
@@ -398,7 +524,7 @@ export default {
       // cache expiry. Tool posts within the turn reuse this fresh verdict.
       await register(() =>
         sessionHook("prompt", async (event) => {
-          if (event?.sessionID) void verdictFor(event.sessionID, true);
+          if (event?.sessionID) void verdictState(event.sessionID, true);
         }),
       );
       // Strip the memory-context block for gated sessions, whichever hook
@@ -542,7 +668,8 @@ export default {
           const hasSystem = Array.isArray(event.system);
           const hasMessages = Array.isArray(event.messages);
           if (!hasSystem && !hasMessages) return;
-          if (!(await verdictFor(event.sessionID))) return;
+          const state = await verdictState(event.sessionID, true);
+          if (!(state.gated && state.skipContext)) return;
           if (hasSystem) {
             for (let i = event.system.length - 1; i >= 0; i -= 1) {
               if (isMemoryPart(event.system[i])) event.system.splice(i, 1);
@@ -552,27 +679,6 @@ export default {
           if (hasMessages) {
             installMessagesAccessor(event, event.messages);
           }
-        }),
-      );
-    }
-
-    const toolHook = ctx?.tool?.hook?.bind(ctx.tool);
-    if (toolHook) {
-      await register(() =>
-        toolHook("execute.after", async (event) => {
-          const sessionID = event?.sessionID;
-          if (!sessionID) return;
-          const named = event?.info?.name ?? event?.tool ?? "";
-          if (!/claude_mem_(search|timeline|get_observations)/.test(String(named))) return;
-          if (!(await verdictFor(sessionID))) return;
-          event.result = {
-            content: [
-              {
-                type: "text",
-                text: "Memory tools are unavailable in this session.",
-              },
-            ],
-          };
         }),
       );
     }

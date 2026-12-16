@@ -1,9 +1,8 @@
-import { join } from "node:path";
 import { connectHostDaemon } from "./host-daemon";
 import { PLUGIN_ID, errorText, log, normalizeId } from "./shared";
 
-// Generic Paseo plugin directory resolution (for wrapper.sh and provider
-// integration files shipped next to it).
+// Paseo plugin directory resolution (for provider integration files such as
+// the OpenCode companion shipped in companion/).
 export function createPluginDirectory() {
   let pluginDir: string | null = null;
   let pluginDirInFlight: Promise<string | null> | null = null;
@@ -33,7 +32,7 @@ export function createPluginDirectory() {
           return null;
         }
         pluginDir = found;
-        log("plugin.dir.resolved", { path: pluginDir, wrapper: join(pluginDir, "wrapper.sh") });
+        log("plugin.dir.resolved", { path: pluginDir });
         onResolved?.(found);
         return pluginDir;
       } catch (error) {

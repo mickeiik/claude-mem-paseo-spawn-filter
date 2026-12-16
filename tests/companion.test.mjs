@@ -9,12 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const COMPANION_SOURCE = join(REPO_ROOT, "companion", "claude-mem-paseo-spawn-filter.js");
 const TEST_TOKEN = "A".repeat(43);
-const ENV_KEYS = [
-  "PASEO_HOME",
-  "CLAUDE_MEM_PASEO_GATE_URL",
-  "OPENCODE_CONFIG_CONTENT",
-  "CLAUDE_MEM_WORKER_URL",
-];
+const ENV_KEYS = ["PASEO_HOME", "CLAUDE_MEM_PASEO_GATE_URL", "OPENCODE_CONFIG_CONTENT"];
 
 async function waitFor(predicate, message, timeoutMs = 3_000, intervalMs = 25) {
   const deadline = Date.now() + timeoutMs;
@@ -39,8 +34,24 @@ describe("companion", { concurrency: false }, () => {
   const verdictQueries = [];
   const hellos = [];
   const hooks = {};
-  const toolHooks = {};
   let flipGated2 = false;
+  const flagsBySession = new Map([
+    ["ses_gated", { skipObservations: true, skipContext: true }],
+    ["ses_gated2", { skipObservations: true, skipContext: true }],
+    ["ses_flags_obs_only", { skipObservations: true, skipContext: false }],
+    ["ses_flags_ctx_only", { skipObservations: false, skipContext: true }],
+    ["ses_flags_off", { skipObservations: false, skipContext: false }],
+    ["ses_flags_live", { skipObservations: true, skipContext: true }],
+  ]);
+  const agentIdsBySession = new Map([
+    ["ses_gated", "agent-1"],
+    ["ses_gated2", "agent-1"],
+    ["ses_root", "agent-2"],
+    ["ses_flags_obs_only", "agent-flags-obs"],
+    ["ses_flags_ctx_only", "agent-flags-ctx"],
+    ["ses_flags_off", "agent-flags-off"],
+    ["ses_flags_live", "agent-flags-live"],
+  ]);
 
   // Models OpenCode's post-context-hook `messages = messages.map(qCH)`
   // normalization, which builds a fresh array with cloned messages/parts.
@@ -85,7 +96,6 @@ describe("companion", { concurrency: false }, () => {
     writeFileSync(tokenPath, TEST_TOKEN);
 
     delete process.env.OPENCODE_CONFIG_CONTENT;
-    delete process.env.CLAUDE_MEM_WORKER_URL;
     process.env.PASEO_HOME = paseoHome;
 
     gate = createServer(async (req, res) => {
@@ -98,16 +108,25 @@ describe("companion", { concurrency: false }, () => {
       if (url.pathname === "/gate/verdict") {
         const ses = url.searchParams.get("sessionId");
         verdictQueries.push(ses);
-        const gated = ses === "ses_gated" || (!flipGated2 && ses === "ses_gated2");
+        const flags = flagsBySession.get(ses);
+        const flagGated =
+          ses !== "ses_gated" && ses !== "ses_gated2" && Boolean(flags);
+        const gated =
+          ses === "ses_gated" ||
+          (!flipGated2 && ses === "ses_gated2") ||
+          flagGated;
         const known = ses !== "ses_unknown";
-        const agentId =
-          ses === "ses_gated" || ses === "ses_gated2"
-            ? "agent-1"
-            : ses === "ses_root"
-              ? "agent-2"
-              : null;
+        const agentId = agentIdsBySession.get(ses) ?? null;
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ gated, known, agentId }));
+        res.end(
+          JSON.stringify({
+            gated,
+            known,
+            agentId,
+            skipObservations: gated ? flags?.skipObservations === true : false,
+            skipContext: gated ? flags?.skipContext === true : false,
+          }),
+        );
         return;
       }
       if (url.pathname === "/gate/hello") {
@@ -146,15 +165,10 @@ describe("companion", { concurrency: false }, () => {
     companion = (await import(pathToFileURL(companionCopy).href)).default;
 
     const fakeCtx = {
+      location: { directory: "/tmp/companion-test-workspace" },
       session: {
         hook: async (name, cb) => {
           hooks[name] = cb;
-          return { dispose() {} };
-        },
-      },
-      tool: {
-        hook: async (name, cb) => {
-          toolHooks[name] = cb;
           return { dispose() {} };
         },
       },
@@ -182,10 +196,10 @@ describe("companion", { concurrency: false }, () => {
     }
   });
 
-  test("registers hooks", () => {
+  test("registers session hooks only", () => {
     assert.equal(typeof hooks.context, "function", "context hook registered");
     assert.equal(typeof hooks.prompt, "function", "prompt hook registered");
-    assert.equal(typeof toolHooks["execute.after"], "function", "tool hook registered");
+    assert.deepEqual(Object.keys(hooks).sort(), ["context", "prompt"]);
     console.log("PASS hooks registered");
   });
 
@@ -195,7 +209,8 @@ describe("companion", { concurrency: false }, () => {
     assert.equal(typeof hellos[0].serverStartEpochMs, "number");
     assert.equal(typeof hellos[0].loadEpochMs, "number");
     assert.equal(hellos[0].paseoManaged, false);
-    assert.equal(hellos[0].discardEnv, false);
+    assert.deepEqual(hellos[0].directories, ["/tmp/companion-test-workspace"]);
+    assert.equal("discardEnv" in hellos[0], false);
     console.log("PASS hello heartbeat", JSON.stringify(hellos[0]));
   });
 
@@ -251,6 +266,160 @@ describe("companion", { concurrency: false }, () => {
     assert.equal(res.status, 200);
     assert.equal(workerCalls.length, before + 1, "inject GET itself passes (strip is hook-level)");
     console.log("PASS non-capture path passthrough");
+  });
+
+  test("follows skipObservations independently of skipContext", async () => {
+    // gated + skipObservations=true + skipContext=false: capture is dropped,
+    // memory context and tool behavior remain untouched.
+    const before = workerCalls.length;
+    const res = await fetch("https://mem.example/api/sessions/observations", {
+      method: "POST",
+      body: JSON.stringify({ contentSessionId: "ses_flags_obs_only", tool_name: "bash" }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(workerCalls.length, before, "obs-only: capture must not reach worker");
+
+    const system = [
+      { type: "text", text: "base prompt" },
+      { type: "text", text: "<claude-mem-context>\nKEEP MEMORY\n</claude-mem-context>" },
+    ];
+    const event = {
+      sessionID: "ses_flags_obs_only",
+      system,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "question" },
+            { type: "text", text: "<claude-mem-context>\nKEEP RECALL\n</claude-mem-context>" },
+          ],
+        },
+      ],
+    };
+    await hooks.context(event);
+    assert.equal(system.length, 2, "obs-only: system context kept");
+    assert.match(system[1].text, /KEEP MEMORY/);
+    assert.equal(event.messages[0].content.length, 2, "obs-only: message context kept");
+    assert.match(event.messages[0].content[1].text, /KEEP RECALL/);
+    console.log("PASS flags obs-only");
+  });
+
+  test("follows skipContext independently of skipObservations", async () => {
+    // gated + skipObservations=false + skipContext=true: capture passes,
+    // injected memory context is stripped.
+    const before = workerCalls.length;
+    const res = await fetch("https://mem.example/api/sessions/observations", {
+      method: "POST",
+      body: JSON.stringify({ contentSessionId: "ses_flags_ctx_only", tool_name: "bash" }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(workerCalls.length, before + 1, "ctx-only: capture passes through");
+
+    const system = [
+      { type: "text", text: "base prompt" },
+      { type: "text", text: "<claude-mem-context>\nSTRIP MEMORY\n</claude-mem-context>" },
+    ];
+    const event = {
+      sessionID: "ses_flags_ctx_only",
+      system,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "question" },
+            { type: "text", text: "<claude-mem-context>\nSTRIP RECALL\n</claude-mem-context>" },
+          ],
+        },
+      ],
+    };
+    await hooks.context(event);
+    assert.equal(system.length, 1, "ctx-only: system context stripped");
+    assert.equal(system[0].text, "base prompt");
+    assert.equal(event.messages[0].content.length, 1, "ctx-only: message context stripped");
+    assert.equal(event.messages[0].content[0].text, "question");
+    console.log("PASS flags ctx-only");
+  });
+
+  test("does nothing when claude-mem skip flags are both false", async () => {
+    const before = workerCalls.length;
+    const res = await fetch("https://mem.example/api/sessions/observations", {
+      method: "POST",
+      body: JSON.stringify({ contentSessionId: "ses_flags_off", tool_name: "bash" }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(workerCalls.length, before + 1, "flags-off: capture passes through");
+
+    const system = [
+      { type: "text", text: "base prompt" },
+      { type: "text", text: "<claude-mem-context>\nKEEP MEMORY\n</claude-mem-context>" },
+    ];
+    const event = {
+      sessionID: "ses_flags_off",
+      system,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "question" },
+            { type: "text", text: "<claude-mem-context>\nKEEP RECALL\n</claude-mem-context>" },
+          ],
+        },
+      ],
+    };
+    await hooks.context(event);
+    assert.equal(system.length, 2, "flags-off: system context kept");
+    assert.equal(event.messages[0].content.length, 2, "flags-off: message context kept");
+    console.log("PASS flags off");
+  });
+
+  test("prompt revalidation follows changed claude-mem flags and flushes buffered capture", async () => {
+    const before = workerCalls.length;
+    const res = await fetch("https://mem.example/api/sessions/observations", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-claude-mem-token": "local-secret",
+      },
+      body: JSON.stringify({ contentSessionId: "ses_flags_live", tool_name: "bash" }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(workerCalls.length, before, "initial skipObservations=true buffers capture");
+
+    flagsBySession.set("ses_flags_live", { skipObservations: false, skipContext: false });
+    const queriesBefore = verdictQueries.filter((s) => s === "ses_flags_live").length;
+    await hooks.prompt({ sessionID: "ses_flags_live" });
+    await waitFor(
+      () => verdictQueries.filter((s) => s === "ses_flags_live").length === queriesBefore + 1,
+      "live prompt verdict revalidated",
+    );
+    await waitFor(() => workerCalls.length >= before + 1, "buffered capture flushed when skipObservations turns off");
+    assert.equal(workerCalls.length, before + 1, "buffered capture flushed once");
+    assert.match(workerCalls[before].init.body, /ses_flags_live/);
+    assert.equal(
+      workerCalls[before].init.headers["x-claude-mem-token"],
+      "local-secret",
+      "buffered capture replays original worker auth headers",
+    );
+    assert.equal(workerCalls[before].init.headers["content-type"], "application/json");
+
+    const resAfter = await fetch("https://mem.example/api/sessions/observations", {
+      method: "POST",
+      body: JSON.stringify({ contentSessionId: "ses_flags_live", tool_name: "read" }),
+    });
+    assert.equal(resAfter.status, 200);
+    assert.equal(workerCalls.length, before + 2, "capture passes after skipObservations turns off");
+    console.log("PASS flags live revalidation");
+  });
+
+  test("context hook force-refreshes verdict for runtime setting changes", async () => {
+    flagsBySession.set("ses_flags_ctx_only", { skipObservations: false, skipContext: false });
+    const system = [
+      { type: "text", text: "base prompt" },
+      { type: "text", text: "<claude-mem-context>\nKEEP AFTER FLIP\n</claude-mem-context>" },
+    ];
+    await hooks.context({ sessionID: "ses_flags_ctx_only", system });
+    assert.equal(system.length, 2, "context hook picks up skipContext=false without waiting for TTL");
+    console.log("PASS context hook force refresh");
   });
 
   test("strips memory context for gated sessions only", async () => {
@@ -558,18 +727,6 @@ describe("companion", { concurrency: false }, () => {
     const res = await fetch("https://mem.example/api/context/inject?cwd=/x", { method: "GET" });
     assert.equal(res.status, 200);
     console.log(`INFO ALS inject dropped=${workerCalls.length === before}`);
-  });
-
-  test("blanks claude_mem tool results for gated sessions", async () => {
-    const toolEvent = {
-      sessionID: "ses_gated",
-      tool: "claude_mem_search",
-      info: { name: "claude_mem_search" },
-      result: { content: [{ type: "text", text: "MEMORY RESULTS" }] },
-    };
-    await toolHooks["execute.after"](toolEvent);
-    assert.match(toolEvent.result.content[0].text, /unavailable/);
-    console.log("PASS tool result blanked for gated");
   });
 
   test("missing token fails open", async () => {

@@ -8,52 +8,68 @@ status/evidence already records PASS for the current fingerprint and tested
 revision/attempt.
 
 Disposable-environment precondition: use only fresh temporary directories for
-PASEO_HOME, OPENCODE_CONFIG_DIR, workspace, and an isolated claude-mem
-worker/data directory. Never use production ~/.paseo, ~/.config/opencode, real
-user workspaces, production worker data, or real secrets. Set the isolated
-claude-mem environment with `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`; this is the
-supported configuration (the plugin supplies the Paseo-side equivalent
-enforcement for top-level Paseo-spawned/background agents and does not read the
-flag at runtime). OpenCode is the only supported provider for this checklist;
-other Paseo providers are unsupported and not live-tested. If the required
-prerequisites (Paseo CLI/daemon, OpenCode, claude-mem worker, disposable
-provider credentials, expected checkout/ref) are missing, do NOT run in a
-shared environment: post a BLOCKED comment naming the exact missing
+PASEO_HOME, OPENCODE_CONFIG_DIR, workspace, and an isolated claude-mem data
+directory (`CLAUDE_MEM_DATA_DIR`). Never use production ~/.paseo,
+~/.config/opencode, real user workspaces, production worker data, or real
+secrets. Configure behavior only through the isolated claude-mem
+`settings.json` (and its environment overrides as needed); the Paseo plugin has
+no settings of its own. A deterministic local OpenAI-compatible mock provider
+may supply model/observer responses in the disposable environment; record that
+in the evidence. OpenCode is the only supported provider for this
+checklist; other Paseo providers are unsupported and are intentionally untouched
+no-ops. If the required prerequisites (Paseo CLI/daemon, OpenCode, claude-mem
+worker, disposable provider credentials, expected checkout/ref) are missing, do
+NOT run in a shared environment: post a BLOCKED comment naming the exact missing
 prerequisite, add `needs-human` (if not already present), and mention the owner
 once for this new fingerprint. Stop.
 
 Checklist to run in the disposable environment:
 1. Install the expected plugin revision (tag/ref/branch from the tracker/PR)
    and verify `paseo plugin ls --json` shows the expected revision/status
-   running, wrapper.sh is executable, the companion was copied into the
-   disposable OpenCode plugins directory, and gate-token is only in temp
-   plugin-data.
-2. Open a root OpenCode session and confirm claude-mem records an observation.
-3. Have Paseo spawn OpenCode agents (including a background helper) and verify
-   spawned/background sessions produce no observations, no
-   `<claude-mem-context>` is injected, and claude_mem_search /
-   claude_mem_timeline / claude_mem_get_observations results are blanked.
-4. Semantic recall guard: with the supported configuration
-   CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true, run with the default
-   CLAUDE_MEM_SEMANTIC_INJECT unset/false, then repeat with
-   CLAUDE_MEM_SEMANTIC_INJECT=true. claude-mem 17.11.0 semantic recall can append
+   running, the companion was copied into the disposable OpenCode plugins
+   directory, gate-token is only in temp plugin-data, and no Paseo plugin
+   settings/UI exists. Confirm there is no wrapper/dedicated-server fallback and
+   no injected `CLAUDE_MEM_WORKER_URL`.
+2. Open a root OpenCode session and confirm claude-mem records observations and
+   injects context for it regardless of the two skip flags.
+3. Flag matrix: set each combination of
+   `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` / `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT`
+   in the isolated claude-mem settings and verify spawned + background agents:
+   - false/false: normal behavior (capture reaches worker, context injection
+     allowed; Paseo plugin no-op).
+   - true/false: no capture reaches the worker; context is still injected into
+     system prompts and user messages; memory tools work.
+   - false/true: capture reaches the worker; no `<claude-mem-context>` block is
+     injected into system prompts or user messages; memory tools still work.
+   - true/true: neither capture nor context injection occurs; memory tools still
+     work.
+4. Semantic recall guard: for skipContext=true rows, run with
+   `CLAUDE_MEM_SEMANTIC_INJECT` unset/false then `true`; claude-mem can append
    `<claude-mem-context>` blocks to user messages as well as system prompts, and
    the companion strips context blocks from both. Verify no recalled memory
-   reaches a spawned agent while semantic injection is enabled, against a root
-   control that still receives recall.
-5. Cleanup/disable/re-enable: disable/remove in temp env, verify cached verdict
-   expiry resumes capture, the companion is removed only when
+   reaches spawned/background agents while a root control still receives recall.
+   For skipContext=false, verify context/semantic recall is not stripped.
+5. Runtime settings changes and coverage fail-open: edit the isolated
+   claude-mem `settings.json` without reloading the Paseo plugin and verify the
+   next verdict/prompt follows the new flags (including buffered suppressed
+   capture flushing when skipObservations becomes false). Verify that with the
+   companion unavailable/unloaded, opens still succeed unchanged (normal
+   capture/context) and the coverage notification is produced. Optionally check
+   a non-OpenCode provider open request is unchanged with no wrap/env.
+6. Cleanup/disable/re-enable: disable/remove in temp env, verify cached verdict
+   expiry resumes normal capture, the companion is removed only when
    byte-identical/marker-matching (handle a user-modified copy manually when
-   testing that case), no plugin process remains, and loopback port 37999 is
-   not listening; re-enable and verify recovery.
-6. Clean up temp dirs/processes/worker and redact all secrets, gate tokens, and
+   testing that case), no plugin process remains, and loopback port 37999 is no
+   longer listening; re-enable and verify recovery.
+7. Clean up temp dirs/processes/worker and redact all secrets, gate tokens, and
    provider credentials.
 
 Evidence: post ONE evidence comment on the tracker/PR containing exact
-commands, versions/SHAs (plugin, Paseo, OpenCode, claude-mem), results, and
-redacted log excerpts; update the single `<!-- maintenance-status -->` comment
-in place and include/update `<!-- livecheck:<fingerprint> -->` plus attempt and
-revision context. Stay idempotent; never duplicate evidence.
+commands, versions/SHAs (plugin, Paseo, OpenCode, claude-mem), settings used,
+results, and redacted log excerpts; update the single
+`<!-- maintenance-status -->` comment in place and include/update
+`<!-- livecheck:<fingerprint> -->` plus attempt and revision context. Stay
+idempotent; never duplicate evidence.
 
 Routing:
 - PASS: record PASS in the evidence/status marker, remove `needs-live-check`,

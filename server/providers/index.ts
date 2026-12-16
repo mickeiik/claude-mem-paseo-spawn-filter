@@ -8,8 +8,8 @@ export type {
   ProviderRegistry,
 } from "./types";
 
-// Internal adapter registry for future providers; OpenCode is the only
-// provider currently implemented and registered.
+// Internal adapter registry; OpenCode is the only provider implemented and
+// registered. Other Paseo providers get no adapter and are left unchanged.
 export function createProviderRegistry(deps: ProviderDependencies): ProviderRegistry {
   const adapters: ProviderAdapter[] = [createOpenCodeProvider(deps)];
   const byId = new Map<string, ProviderAdapter>(adapters.map((adapter) => [adapter.id, adapter]));

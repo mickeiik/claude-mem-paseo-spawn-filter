@@ -1,14 +1,9 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import { connectHostDaemon } from "./host-daemon";
-import type { DiscardState } from "./listener";
+import type { ClaudeMemSubagentSettings } from "./claude-mem-settings";
 import type { Notifier } from "./notifications";
-import type { PluginDirectory } from "./plugin-dir";
 import type { ProviderRegistry } from "./providers/types";
 import type { Registry } from "./registry";
 import {
-  DISCARD_HOST,
-  DISCARD_PORT,
   GATE_MODE,
   PARENT_LABEL,
   errorText,
@@ -24,7 +19,6 @@ const SNAPSHOT_TIMEOUT_MS = 500;
 const SNAPSHOT_HIT_TTL_MS = 60_000;
 const SNAPSHOT_MISS_TTL_MS = 5_000;
 const SNAPSHOT_CACHE_LIMIT = 500;
-const PLUGIN_DIR_WAIT_MS = 300;
 const SEED_PAGE_LIMIT = 200;
 const SEED_MAX_PAGES = 100;
 
@@ -57,56 +51,11 @@ function logSnapshotShape(source: "seed" | "refresh", snapshot: Record<string, u
 export function createAgentController(options: {
   registry: Registry;
   notifier: Notifier;
-  discardState: DiscardState;
-  isDiscardListening: () => boolean;
-  pluginDir: PluginDirectory;
+  readSettings: () => ClaudeMemSubagentSettings;
   providers: ProviderRegistry;
 }) {
-  const { registry, notifier, discardState, isDiscardListening, pluginDir, providers } = options;
+  const { registry, notifier, readSettings, providers } = options;
   const { notifyFailOpenFailure } = notifier;
-
-  // Provider launchWrap capability (docs: a wrap for a provider without it
-  // fails the open). Feature-detected and cached; unknown means keep the
-  // current wrap behaviour for built-in providers.
-  let launchWrapByProvider: Map<string, boolean> | null = null;
-  let providerCapsInFlight: Promise<void> | null = null;
-
-  function ensureProviderCaps(paseo: any): Promise<void> {
-    if (launchWrapByProvider || providerCapsInFlight) return providerCapsInFlight ?? Promise.resolve();
-    if (typeof paseo?.providers?.snapshot !== "function") return Promise.resolve();
-    providerCapsInFlight = (async () => {
-      try {
-        const result = await withTimeout(
-          Promise.resolve().then(() => paseo.providers.snapshot()),
-          1_000,
-        );
-        if (result.kind !== "value") return;
-        const entries: any[] = Array.isArray(result.value)
-          ? result.value
-          : Array.isArray((result.value as any)?.entries)
-            ? (result.value as any).entries
-            : Array.isArray((result.value as any)?.providers)
-              ? (result.value as any).providers
-              : [];
-        const caps = new Map<string, boolean>();
-        for (const entry of entries) {
-          const provider = normalizeId(entry?.provider ?? entry?.id);
-          if (provider && typeof entry?.launchWrap === "boolean") {
-            caps.set(provider, entry.launchWrap);
-          }
-        }
-        if (caps.size > 0) {
-          launchWrapByProvider = caps;
-          log("provider.caps", { launchWrap: Object.fromEntries(caps) });
-        }
-      } catch {
-        // Capability check is best-effort; default to current behaviour.
-      } finally {
-        providerCapsInFlight = null;
-      }
-    })();
-    return providerCapsInFlight;
-  }
 
   // --- Registry seeding at first hook --------------------------------------------
   let seedPromise: Promise<void> | null = null;
@@ -442,7 +391,15 @@ export function createAgentController(options: {
     if (!wouldGate) {
       log("open.classify", { ...base, action: "unchanged" });
       if (classification === "unknown" && GATE_MODE === "enabled") {
-        notifyFailOpenFailure("unknown-classification", base);
+        // Only notify when the gate would actually act: with both skip flags
+        // off, or for an unsupported provider, this plugin is a no-op.
+        const claudeMemSettings = readSettings();
+        const skipEnabled =
+          claudeMemSettings?.skipObservations === true ||
+          claudeMemSettings?.skipContext === true;
+        if (skipEnabled && providers.get(request?.provider)) {
+          notifyFailOpenFailure("unknown-classification", base);
+        }
       }
       return request;
     }
@@ -452,133 +409,65 @@ export function createAgentController(options: {
       return request;
     }
 
-    const providerAdapter = providers.get(request?.provider);
-
-    // A wrap on a provider without launchWrap support fails the open, so
-    // await the (1 s bounded) capability fetch before deciding unless the
-    // provider is verified launchWrap-capable (OpenCode) and never waits here.
-    if (request?.provider && providerAdapter?.verifiedLaunchWrap !== true) {
-      await ensureProviderCaps(paseo);
-    } else {
-      void ensureProviderCaps(paseo);
+    // The Paseo plugin has no settings of its own: it follows claude-mem's
+    // OpenCode plugin subagent flags. When both are off, this open behaves
+    // normally (no companion filtering is requested for the session).
+    const claudeMemSettings = readSettings();
+    const claudeMem = {
+      skipObservations: claudeMemSettings?.skipObservations === true,
+      skipContext: claudeMemSettings?.skipContext === true,
+    };
+    if (!claudeMem.skipObservations && !claudeMem.skipContext) {
+      log("open.classify", {
+        ...base,
+        action: "unchanged",
+        skipReason: "claude-mem-skip-flags-disabled",
+        claudeMem,
+      });
+      return request;
     }
+
+    const providerAdapter = providers.get(request?.provider);
+    if (!providerAdapter) {
+      // Only OpenCode + the claude-mem OpenCode plugin is supported. Other
+      // Paseo providers are intentionally untouched (normal behavior).
+      log("open.classify", {
+        ...base,
+        action: "unchanged",
+        skipReason: "unsupported-provider",
+        claudeMem,
+      });
+      return request;
+    }
+
     providers.syncForPluginDir();
 
-    // OpenCode sessions on a companion-covered shared server need no wrap
-    // (the companion suppresses capture in-process). With coverage
-    // unproven, trigger a provider refresh for this spawn's cwd first:
-    // it initializes that location's plugins (companion included) and
-    // the resulting heartbeat proves coverage before the decision. Only
-    // if that fails does the wrap+env fallback below apply. Tested on
-    // OpenCode 2.5.1: servers also reload plugins at prompt time; upstream
-    // does not promise restart-free loading.
-    if (providerAdapter?.companionCovered?.()) {
-      log("open.classify", { ...base, action: "companion-covered" });
+    // The OpenCode companion is the only enforcement path: it reads the
+    // per-session verdict (classification + claude-mem skip flags) and applies
+    // capture/context suppression in-process. If coverage is not yet proven,
+    // trigger the refresh-assisted bootstrap for this cwd to initialize the
+    // location's plugins and prove coverage; the open itself always proceeds
+    // unchanged (fail-open) and the companion still enforces if it loads.
+    if (providerAdapter.companionCovered?.(request?.cwd ?? null)) {
+      log("open.classify", { ...base, action: "companion-covered", claudeMem });
       return request;
     }
-    if (
-      providerAdapter?.hasCompanionFile?.() &&
-      (await providerAdapter?.tryRefreshCover?.(request?.cwd ?? null, paseo))
-    ) {
-      log("open.classify", { ...base, action: "companion-covered", viaRefresh: true });
-      return request;
-    }
-
-    // Unknown capability (fetch failed/pending/entry missing) must not
-    // wrap a non-verified provider: a wrap there would fail the open.
-    // Fail open to counted instead. Verified providers (OpenCode) skip
-    // this check, so the existing false check below still applies normally.
-    if (
-      request?.provider &&
-      providerAdapter?.verifiedLaunchWrap !== true &&
-      launchWrapByProvider?.get(request.provider) !== true
-    ) {
+    if (await providerAdapter.tryRefreshCover?.(request?.cwd ?? null, paseo)) {
       log("open.classify", {
         ...base,
-        action: "unchanged",
-        skipReason: "launchwrap-unknown",
-      });
-      notifyFailOpenFailure("launchwrap-unknown", {
-        ...base,
-        skipReason: "launchwrap-unknown",
+        action: "companion-covered",
+        viaRefresh: true,
+        claudeMem,
       });
       return request;
     }
-
-    if (
-      request?.provider &&
-      launchWrapByProvider?.get(request.provider) === false
-    ) {
-      log("open.classify", {
-        ...base,
-        action: "unchanged",
-        skipReason: "launchwrap-unsupported",
-      });
-      notifyFailOpenFailure("launchwrap-unsupported", {
-        ...base,
-        skipReason: "launchwrap-unsupported",
-      });
-      return request;
-    }
-
-    if (!isDiscardListening()) {
-      log("open.classify", {
-        ...base,
-        action: "unchanged",
-        skipReason: "discard-not-listening",
-        discardError: discardState.lastError,
-      });
-      notifyFailOpenFailure("discard-not-listening", {
-        ...base,
-        skipReason: "discard-not-listening",
-      });
-      return request;
-    }
-
-    let dir = pluginDir.getPluginDir();
-    if (dir && !existsSync(join(dir, "wrapper.sh"))) {
-      pluginDir.clearPluginDir();
-      dir = null;
-    }
-    if (!dir) {
-      const resolved = await withTimeout(pluginDir.resolvePluginDir(), PLUGIN_DIR_WAIT_MS);
-      if (resolved.kind === "value") dir = resolved.value;
-    }
-    if (!dir) {
-      log("open.classify", { ...base, action: "unchanged", skipReason: "plugin-dir-unavailable" });
-      notifyFailOpenFailure("plugin-dir-unavailable", {
-        ...base,
-        skipReason: "plugin-dir-unavailable",
-      });
-      return request;
-    }
-
-    if (!existsSync(join(dir, "wrapper.sh"))) {
-      log("open.classify", { ...base, action: "unchanged", skipReason: "plugin-dir-unavailable" });
-      notifyFailOpenFailure("plugin-dir-unavailable", {
-        ...base,
-        skipReason: "plugin-dir-unavailable",
-      });
-      return request;
-    }
-
-    const wrapperPath = join(dir, "wrapper.sh");
-    const discardUrl = `http://${DISCARD_HOST}:${DISCARD_PORT}`;
-    log("open.classify", { ...base, action: "wrap+env", wrapperPath, discardUrl });
-    log("gate.applied", {
-      agentId,
-      classification,
-      parentAgentId,
-      background,
-      wrapperPath,
-      discardUrl,
-      envKey: "CLAUDE_MEM_WORKER_URL",
+    log("open.classify", {
+      ...base,
+      action: "unchanged",
+      skipReason: "companion-not-covered",
+      claudeMem,
     });
-    return {
-      ...request,
-      wrap: [wrapperPath] as const,
-      env: { ...(request?.env ?? {}), CLAUDE_MEM_WORKER_URL: discardUrl },
-    };
+    return request;
   }
 
   return { ensureSeeded, ensureAgentUpdates, recordAgent, observeAgent, classifyOpen };

@@ -28,11 +28,6 @@ jobs:
         run: npm run typecheck
       - name: Test
         run: npm test
-      - name: Validate wrapper script
-        run: |
-          set -euo pipefail
-          sh -n wrapper.sh
-          test -x wrapper.sh
       - name: Check whitespace and package contents
         run: |
           set -euo pipefail

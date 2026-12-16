@@ -68,6 +68,10 @@ owner keeps review, merge, and release gates.
   secrets and redact all evidence.
 - Keep `DRY_RUN=1 node scripts/upstream-watch.mjs` as a local validation check;
   verify the rolling issue marker matches the format above.
+- Maintenance agents enforce the extension invariants in `docs/maintenance.md`:
+  OpenCode only, companion-only enforcement, no Paseo settings/settings
+  screen/client entry, follows claude-mem settings at runtime, no wrapper/launch
+  wrap/discard fallback.
 - Dependabot alerts and security updates are enabled in repository settings;
   `.github/dependabot.yml` handles weekly devDependency and GitHub Actions
   updates separately from the upstream watcher (manual owner merge, no

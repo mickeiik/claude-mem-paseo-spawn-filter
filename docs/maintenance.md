@@ -10,25 +10,49 @@ credentials, or automation that calls an LLM is included in the repository.
 
 | Component | Supported / recorded version | Verification status |
 | --- | --- | --- |
-| Plugin package | `0.1.1` | This tagged release. |
-| Paseo | `>=0.21.3 <0.22.0` (from `paseo-plugin.json`) | Latest recorded live verification: `0.21.3` on 2026-12-15. Newer upstream releases are not claimed as live-tested. |
-| OpenCode | `2.5.1` | **Supported provider: OpenCode only.** Latest recorded live verification: `2.5.1` on 2026-12-15; only provider live-tested end-to-end. All other Paseo providers are unsupported and not live-tested. |
-| claude-mem | `17.11.0` baseline in the watcher | Intended/required configuration: `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`. Semantic recall can append `<claude-mem-context>` blocks to user messages as well as system prompts; the companion strips context blocks from both. Live-verified 2026-12-16 with claude-mem `17.11.0` plugin and OpenCode `2.5.1`: gated sessions receive no recalled context while the root control does. |
+| Plugin package | `0.2.0` | This tagged release. Flag-following, companion-only changes; `npm run typecheck`, `npm test` (59 tests), review follow-up fixes, and disposable live-check passed 2026-12-16. |
+| Paseo | `>=0.21.3 <0.22.0` (from `paseo-plugin.json`) | Latest recorded live verification: `0.21.3` on 2026-12-16 (plus `0.21.3` baseline 2026-12-15). Newer upstream releases are not claimed as live-tested. |
+| OpenCode | `2.5.1` | **Supported provider: OpenCode only.** Latest recorded live verification: `2.5.1` on 2026-12-16; only provider live-tested end-to-end. All other Paseo providers are unsupported and intentionally untouched (opens pass through unchanged). |
+| claude-mem | `17.11.0` baseline in the watcher | Settings-following contract: `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` and `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT` are read from `~/.claude-mem/settings.json` (or `$CLAUDE_MEM_DATA_DIR/settings.json`) with claude-mem's defaults/precedence, both default `false`. Live-verified 2026-12-16 with claude-mem `17.11.0` plugin + worker in a disposable environment (four-combination matrix, semantic injection both `false` and `true`, runtime settings re-read/buffer flush, fail-open, disable/re-enable). |
 
-**Scope and provider support:** **Supported provider: OpenCode only** (live-tested
-with Paseo `0.21.3` / OpenCode `2.5.1` / claude-mem `17.11.0` plugin);
-`server/providers/` is an internal seam, and only OpenCode is implemented and
-registered now. The required claude-mem configuration is
-`CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`: Paseo-spawned agents are top-level
-sessions, so claude-mem cannot classify them as native subagents and this plugin
-supplies the missing Paseo-side enforcement—nothing broader. Using it without
-that flag does not make sense. Once enabled, filtering is unconditional and does
-not read or follow claude-mem subagent env flags. Other Paseo providers are
-unsupported and not live-tested, with no support guarantee; their opens pass
-through unchanged/fail open unless the internal generic
-launchWrap+wrap/discard fallback happens to apply (Paseo reports `launchWrap`
-support and the provider's claude-mem client honors `CLAUDE_MEM_WORKER_URL`).
-That path is not provider support or a supported feature.
+## Design invariants
+
+Keep these true in code, docs, tests, and maintenance prompts:
+
+1. **Extension, not a separate integration.** The Paseo plugin extends the
+   claude-mem OpenCode plugin by supplying Paseo provenance: it makes
+   claude-mem's subagent skip settings apply to Paseo-spawned and background
+   agents, which are top-level provider sessions.
+2. **No Paseo settings.** The plugin has no settings document, settings screen,
+   manifest settings, custom config file, or client entry. Do not add one. The
+   only configuration is claude-mem's own settings.
+3. **Follow claude-mem at runtime.** Read both
+   `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` and
+   `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT` with claude-mem's resolution and
+   precedence: `$CLAUDE_MEM_DATA_DIR/settings.json` else
+   `~/.claude-mem/settings.json`; flat keys or legacy nested `env`; booleans or
+   strings; trimmed case-insensitive `"true"`; defaults `false`; file then
+   process-environment overrides. Re-read so settings edits apply without
+   reloading the Paseo plugin. Do not hardcode an override.
+4. **Supported provider: OpenCode only.** Other Paseo providers are a hard
+   no-op: their opens pass through unchanged, with no provider companion,
+   session-id mapping, launch wrap, or environment rewriting. There is no
+   `wrapper.sh`, discard listener, dedicated-server fallback, or
+   `CLAUDE_MEM_WORKER_URL` injection.
+5. **Behavior parity with claude-mem.** `skipObservations` suppresses all
+   capture (session init, user prompt, tool observations, summaries) for
+   spawned/background sessions. `skipContext` strips injected
+   `<claude-mem-context>` blocks from system prompts and user messages,
+   including semantic recall. Both flags are independent. Do not disable
+   claude-mem memory tools (`skipContext` does not do that upstream). When both
+   are `false`, spawned/background sessions behave normally and the plugin does
+   nothing. Roots and non-Paseo sessions are never affected.
+6. **Companion-only enforcement, fail-open.** The OpenCode companion applies the
+   verdict flags in-process. Coverage proof is scoped to the target location
+   directory via companion heartbeats; a companion loaded elsewhere is not proof.
+   If the companion is not loaded, opens still proceed unchanged (normal
+   capture/context) and the user is notified; never reintroduce a hidden
+   environment-redirection fallback.
 
 The `requirements.paseo` range in `paseo-plugin.json` is a manifest range, not a
 runtime guarantee. Paseo, OpenCode, and claude-mem change quickly; treat the
@@ -40,8 +64,7 @@ compatibility with the latest upstream versions.
 Three focused workflows under `.github/workflows/` run:
 
 - **CI** (`.github/workflows/ci.yml`) on pull requests and branch pushes (not
-  tags): `npm ci`, `npm run typecheck`, `npm test`, `sh -n wrapper.sh`,
-  `test -x wrapper.sh`, plus `git diff --check` and
+  tags): `npm ci`, `npm run typecheck`, `npm test`, plus `git diff --check` and
   `npm pack --dry-run --json`.
 - **Upstream watch** (`.github/workflows/upstream-watch.yml`) on `schedule`
   (`0 3 * * 1`, Mondays 03:00 UTC) and `workflow_dispatch`. It runs `npm ci`,
@@ -103,12 +126,15 @@ either:
 
 The patterns are coarse triage hints, not proof of a breaking change: they
 cover `breaking change(s)`/`breaking:`, deprecation, plugin/provider/extension/
-SDK/hook API-contract validation, `launchWrap`/`launch wrap`/`parentAgentId`/
-`parent-agent-id`/`agent.open.before`, claude-mem/OpenCode contract mentions,
-`CLAUDE_MEM_WORKER_URL`/`WORKER_PORT`/`PASEO_GATE_URL`, `memory-context`,
-sessions API paths, context inject, and memory injection. Routine release notes
-do not match. The previous issue body marker/state is compared so the same
-fingerprint and outcome do not ping the owner repeatedly.
+SDK/hook API-contract validation, Paseo provenance hooks
+(`parentAgentId`/`parent-agent-id`/`agent.open.before`/turn hooks), claude-mem
+and OpenCode contract mentions, claude-mem subagent skip flags
+(`CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS`, `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT`,
+`CLAUDE_MEM_SKIP_AGENT_TYPES`), `CLAUDE_MEM_WORKER_URL`/`WORKER_PORT`/
+`PASEO_GATE_URL`/`DATA_DIR`, `memory-context`, sessions API paths, context
+inject, subagent context/observation skip wording, and memory injection.
+Routine release notes do not match. The previous issue body marker/state is
+compared so the same fingerprint and outcome do not ping the owner repeatedly.
 
 Owner mentions are made retry-safe across partial failures. The watcher writes
 a pending-mention marker into the issue body before posting the comment, and the
@@ -138,6 +164,43 @@ at most 3 open pull requests per ecosystem and no auto-merge. Dependabot alerts
 and security updates are enabled in repository settings. Dependency pull
 requests go through CI and human review/merge; releases remain tag-driven.
 
+## Recorded live-check evidence
+
+**2026-12-16 — plugin `0.2.0`:** disposable environment
+(temporary `PASEO_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
+`CLAUDE_MEM_DATA_DIR`, workspace; isolated network namespace with host port
+forwarding disabled; no production config/data used) on Paseo `0.21.3` /
+OpenCode `2.5.1` / claude-mem plugin+worker `17.11.0`, with a deterministic
+local OpenAI-compatible mock provider for OpenCode agents and the claude-mem
+observer (real Paseo, OpenCode, claude-mem hooks/worker HTTP+DB, gate, and
+companion were exercised).
+
+- Seed root observation stored; every root control captured normally and
+  received seed memory context.
+- Four-combination matrix on spawned sessions:
+  - `false/false`: capture reached worker, context/seed memory present.
+  - `true/false`: no capture reached worker, context/seed memory present, and
+    `claude_mem_search` returned results (not blanked).
+  - `false/true`: capture reached worker, no `<claude-mem-context>`/seed memory.
+  - `true/true`: neither capture nor context reached the session.
+  - `skipContext=true` cases repeated with `CLAUDE_MEM_SEMANTIC_INJECT=false`
+    and `true`: context remained stripped and roots still received seed memory.
+  - A background helper (`background:true`, created through the Paseo client)
+    was classified gated; with `true/false` it had no capture row and retained
+    context/seed memory and unblanked tool results.
+- Runtime settings edit from `true/true` to `false/false` without plugin reload:
+  next verdict reflected the new flags, the follow-up prompt received context,
+  and the buffered first-turn capture flushed to worker (session row created).
+- Companion heartbeat coverage matched the target workspace directory
+  (`companion-covered`), with no false companion-loading notifications; disable
+  removed the companion and closed loopback `37999`; enable restored both.
+- Separate fail-open run from a plugin directory without companion source:
+  `companion.source_missing` logged, spawned open returned unchanged
+  (`companion-not-covered`), `companion-not-loading` notification sent, capture
+  and context behaved normally, and no companion/wrapper/dedicated-server/
+  `gate.applied` path existed.
+- Temp processes and directories cleaned after evidence capture.
+
 ## Live-check checklist (Prompt 2)
 
 Use this checklist for runtime verification. It matches
@@ -146,55 +209,64 @@ Use this checklist for runtime verification. It matches
 
 1. **Disposable environment only.** Create fresh temporary directories for
    `PASEO_HOME`, `OPENCODE_CONFIG_DIR`, and the test workspace; use an isolated
-   claude-mem worker/data directory and disposable provider credentials. Never
-   point at production `~/.paseo`, `~/.config/opencode`, real user workspaces,
-   or production worker data. Set the isolated claude-mem environment with
-   `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true` for the supported configuration (this
-   plugin supplies the Paseo-side equivalent enforcement for top-level
-   Paseo-spawned/background agents and does not read the flag at runtime).
-   OpenCode is the only supported provider for this checklist. Record paths and
-   clean up processes and temp directories afterward.
+   claude-mem data directory (`CLAUDE_MEM_DATA_DIR`) and disposable provider
+   credentials. Never point at production `~/.paseo`, `~/.config/opencode`, real
+   user workspaces, or production worker data. Configure behavior only through
+   the isolated claude-mem `settings.json` (or its environment overrides); the
+   Paseo plugin has no settings. OpenCode is the only supported provider for this
+   checklist. A deterministic local OpenAI-compatible mock provider may supply
+   model/observer responses in the disposable environment; record that clearly.
+   Record paths and clean up processes and temp directories afterward.
 2. **Install expected revision.** Install the expected plugin revision in the
    disposable environment (for example `paseo plugin install github:<repo> --ref <ref>`
    or a local checkout install). Confirm `paseo plugin ls --json` shows the
-   plugin running at the expected revision, `wrapper.sh` is executable, the
-   companion was copied into the disposable OpenCode plugins directory, and a
-   `gate-token` exists only in the disposable plugin-data directory.
-3. **Root observation.** Start a root OpenCode session (user-launched, not
-   spawned by another agent) and confirm claude-mem records an observation for
-   it in the isolated worker.
-4. **Spawned and background suppression.** Have Paseo spawn OpenCode agents,
-   including a background helper agent, and confirm for the spawned/background
-   sessions:
-   - no claude-mem observations reach the worker;
-   - no `<claude-mem-context>` block is injected into the agent's system
-     prompt;
-   - `claude_mem_search`, `claude_mem_timeline`, and `claude_mem_get_observations`
-     tool results are blanked (`Memory tools are unavailable in this session.`).
-5. **Semantic recall guard.** Run with the supported configuration
-   `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true` in the disposable claude-mem
-   environment: first with `CLAUDE_MEM_SEMANTIC_INJECT` unset/false, then repeat
-   with `CLAUDE_MEM_SEMANTIC_INJECT=true`. This is the supported configuration
-   because claude-mem cannot classify top-level Paseo-spawned sessions as native
-   subagents, so its native skip behavior does not apply to them; the plugin
-   supplies the Paseo-side equivalent enforcement. claude-mem `17.11.0` semantic
-   recall can append `<claude-mem-context>` blocks to user messages as well as
-   system prompts; the companion strips context blocks from both. Verify that no
-   recalled memory reaches a spawned agent while semantic injection is enabled,
-   against a root control session that still receives recall.
-6. **Cleanup / disable / re-enable.** Disable (and/or remove) the plugin in the
+   plugin running at the expected revision, the companion was copied into the
+   disposable OpenCode plugins directory, a `gate-token` exists only in the
+   disposable plugin-data directory, and no Paseo plugin settings/UI exists.
+   Confirm the plugin injects no `CLAUDE_MEM_WORKER_URL` environment and uses no
+   wrapper/dedicated-server fallback.
+3. **Root control.** Start a root OpenCode session (user-launched, not spawned
+   by another agent) and confirm claude-mem records observations and injects
+   context for it regardless of the two skip flags.
+4. **Flag matrix for spawned and background agents.** For each combination of
+   `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` / `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT`
+   in the isolated claude-mem settings, have Paseo spawn OpenCode agents,
+   including a background helper:
+   - `false` / `false`: spawned/background sessions behave normally — capture
+     reaches the worker and context injection is allowed (Paseo plugin no-op).
+   - `true` / `false`: spawned/background sessions send no session init, prompt,
+     tool observations, or summaries to the worker, while memory context is
+     still injected into system prompts and user messages. Memory tools work.
+   - `false` / `true`: spawned/background capture reaches the worker, while no
+     `<claude-mem-context>` block is injected into system prompts or user
+     messages (including semantic recall). Memory tools still work.
+   - `true` / `true`: neither capture nor context injection occurs for
+     spawned/background sessions; memory tools still work.
+5. **Semantic recall guard.** For the `skipContext=true` rows, repeat with
+   `CLAUDE_MEM_SEMANTIC_INJECT` unset/false and then `true`; verify no recalled
+   memory reaches spawned/background agents while a root control still receives
+   recall. For `skipContext=false`, verify context/semantic recall is not stripped
+   from spawned/background sessions.
+6. **Runtime settings changes and coverage fail-open.** Edit the isolated
+   claude-mem `settings.json` without reloading the Paseo plugin and verify the
+   next verdict/prompt follows the new flags (including buffered suppressed
+   capture flushing when `skipObservations` becomes `false`). Verify that if the
+   companion is unavailable/unloaded, opens still succeed unchanged (normal
+   capture/context) and the coverage notification is produced. Optionally check
+   that a non-OpenCode provider open request is unchanged with no wrap/env.
+7. **Cleanup / disable / re-enable.** Disable (and/or remove) the plugin in the
    disposable environment and verify:
-   - new sessions capture normally after cached verdicts expire;
+   - new sessions follow claude-mem normally after cached verdicts expire;
    - the auto-installed companion is removed only when it is still
      byte-identical/marker-matching; record if a user-modified or unresolved
      copy is left behind and remove it manually;
    - no plugin process remains and loopback port `37999` is no longer listening;
-   - re-enabling recreates the companion and restores filtering.
-7. **Evidence and hygiene.** Record plugin, Paseo, OpenCode, and claude-mem
-   versions/SHAs, exact commands, results, and log excerpts. Redact secrets,
-   tokens (including the gate token), provider credentials, and private paths.
-   Record `<!-- livecheck:<fingerprint> -->` with the result in the single
-   status comment; remove/clean temp data and processes.
+   - re-enabling recreates the companion and restores flag-following filtering.
+8. **Evidence and hygiene.** Record plugin, Paseo, OpenCode, and claude-mem
+   versions/SHAs, exact commands, settings used, results, and log excerpts.
+   Redact secrets, tokens (including the gate token), provider credentials, and
+   private paths. Record `<!-- livecheck:<fingerprint> -->` with the result in
+   the single status comment; remove/clean temp data and processes.
 
 ## Retirement / end-of-life runbook
 
@@ -233,14 +305,10 @@ Save evidence outside the repository (redact secrets; never copy `gate-token`):
 mkdir -p "$SNAPSHOT_DIR"
 paseo plugin ls --json > "$SNAPSHOT_DIR/plugin-ls.json"
 # Also save the relevant Paseo/plugin config and logs (redact secrets), and
-# capture wrapped/agent IDs from plugin logs (gate.applied entries) and active
-# agent state. Do not copy gate-token or provider credentials.
+# capture active agent state. Do not copy gate-token or provider credentials.
 ```
 
-Record which wrapped agents are still running and carrying the discard
-`CLAUDE_MEM_WORKER_URL` environment (they will keep discarding until their
-provider session is reopened/reloaded). If archiving `registry.json`, exclude
-`gate-token` entirely.
+If archiving `registry.json`, exclude `gate-token` entirely.
 
 ### Step 2: disable and verify
 
@@ -274,13 +342,6 @@ directory, and `paseo plugin ls --json`; the companion is gone (unless you
 still need to remove a user-modified copy manually), and no plugin process/port
 remains.
 
-Reload any still-wrapped agents **only in an idle window** (reload interrupts a
-running turn):
-
-```bash
-paseo agent reload <agent-id>
-```
-
 Delete plugin data, including `registry.json` and `gate-token`:
 
 ```bash
@@ -290,6 +351,14 @@ rm -rf "$PASEO_HOME/plugin-data/claude-mem-paseo-spawn-filter"
 (`PASEO_HOME` defaults to `~/.paseo`.) Never retain or copy the `gate-token`.
 Leave the shared `daemon.log` to Paseo's own rotation; do not delete or
 truncate it manually.
+
+If upgrading/removing from an older release that still used the removed
+launch-wrap fallback, reload any still-wrapped agents **only in an idle window**
+(reload interrupts a running turn) so their old discard environment is cleared:
+
+```bash
+paseo agent reload <agent-id>
+```
 
 ### Step 4: announce and archive
 
@@ -309,18 +378,20 @@ files manually as noted above.
      missing or the ref does not match;
    - update the version matrix in this document (and the top-level docs where
      relevant) only with recorded evidence;
-   - ensure `CHANGELOG.md` has a non-empty `## <VERSION>` section;
+   - ensure the CHANGELOG has a non-empty `## <VERSION>` section;
    - ensure `package.json` `version` matches `<VERSION>` and
-     `paseo-plugin.json` still carries the intended supported Paseo range.
+     `paseo-plugin.json` still carries the intended supported Paseo range;
+   - re-check the design invariants: OpenCode-only, companion-only enforcement,
+     no Paseo settings/settings screen/client entry, follows claude-mem settings,
+     no wrapper/launch-wrap/env fallback.
 2. **Local verification.**
 
    ```bash
    npm ci
    npm run typecheck
    npm test
-   sh -n wrapper.sh
-   test -x wrapper.sh
    git diff --check
+   npm pack --dry-run --json
    DRY_RUN=1 node scripts/upstream-watch.mjs   # optional report dry-run
    ```
 
@@ -330,11 +401,10 @@ files manually as noted above.
    - tag matches semver `vX.Y.Z`;
    - tag version equals `package.json` version;
    - tag commit is on/ancestor of `origin/main` (`origin main` is fetched);
-   - `CHANGELOG.md` has a heading/section for that version;
+   - CHANGELOG has a heading/section for that version;
    - `README.md` contains the actual `github:${GITHUB_REPOSITORY}` and
      `--ref v${VERSION}` examples;
-   - `npm ci`, `npm run typecheck`, `npm test`, `sh -n wrapper.sh`, and
-     `test -x wrapper.sh` pass.
+   - `npm ci`, `npm run typecheck`, and `npm test` pass.
 
    Only after all validation passes does the workflow extract the curated
    CHANGELOG section and create the GitHub Release with `gh release create`

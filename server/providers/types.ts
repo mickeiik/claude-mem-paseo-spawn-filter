@@ -26,17 +26,13 @@ export type ProviderDependencies = {
 
 export type ProviderAdapter = {
   readonly id: string;
-  /** Provider is known to accept launch wraps, so opens skip the capability probe. */
-  readonly verifiedLaunchWrap: boolean;
-  /** Called when the generic Paseo plugin directory resolves. */
+  /** Called when the Paseo plugin directory resolves. */
   onPluginDirResolved?(dir: string): void;
-  /** Called on gated opens so provider integrations can sync against the plugin directory. */
+  /** Called on open hooks so provider integrations can sync against the plugin directory. */
   syncForPluginDir?(): void;
-  /** Synchronous companion-coverage check; true means this open needs no wrap. */
-  companionCovered?(): boolean;
-  /** Whether the provider companion file is present. */
-  hasCompanionFile?(): boolean;
-  /** Refresh-assisted companion coverage attempt. */
+  /** Synchronous companion-coverage check for a target cwd; true means a companion-loaded location is proven. */
+  companionCovered?(cwd: string | null): boolean;
+  /** Refresh-assisted companion coverage/bootstrap attempt. */
   tryRefreshCover?(cwd: string | null, paseo: any): Promise<boolean>;
   /** Observe an agent on create/turn hooks (for provider-specific session mapping). */
   observeAgent?(agent: any, paseo: any, context: ProviderAgentContext): void;

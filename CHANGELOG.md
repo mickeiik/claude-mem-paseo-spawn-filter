@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.2.0
+
+- Reframed the Paseo plugin as an extension of the claude-mem OpenCode plugin
+  with no settings of its own. It now follows claude-mem's
+  `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` and
+  `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT` settings from claude-mem's `settings.json`
+  (or environment overrides), using claude-mem's defaults (`false`) and
+  precedence, re-read at runtime.
+- Capture suppression now follows `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS`
+  independently of context stripping, which follows
+  `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT`. Removed unconditional memory-tool result
+  blanking to match claude-mem's `skipContext` behavior.
+- Removed `wrapper.sh`, the launch-wrap/discard-env fallback, the discard sink,
+  and generic other-provider fallback. Enforcement is companion-only and
+  fail-open with notification; non-OpenCode Paseo providers are intentionally
+  untouched no-ops.
+- Updated maintenance invariants, live-check matrix, upstream watcher
+  keywords/prompts/tests, templates, and CI/release checks so the
+  extension-with-no-Paseo-settings goal stays enforced.
+- Scoped companion coverage proof to the target directory via companion
+  heartbeats and shared process-wide verdict/buffer state across OpenCode
+  plugin instances, with listener-level settings re-read tests.
+- Hardened review follow-ups: buffered capture replays the original worker
+  request headers, heartbeat coverage tracks per-directory reference counts and
+  load epochs, legacy unversioned fetch patches migrate on setup, the context
+  hook force-refreshes runtime settings, unknown-classification notifications
+  only fire when enforcement is active, and deleted companions are reinstalled
+  during refresh-assisted recovery.
+- Passed 2026-12-16 disposable live-check (Paseo 0.21.3 / OpenCode 2.5.1 /
+  claude-mem plugin+worker 17.11.0; deterministic local OpenAI-compatible mock
+  provider): four flag combinations, root controls, semantic injection on/off,
+  runtime settings re-read + buffer flush, fail-open without companion, and
+  disable/re-enable cleanup.
+
 ## 0.1.1
 
 - Added weekly Dependabot updates for `npm` devDependencies and GitHub Actions
