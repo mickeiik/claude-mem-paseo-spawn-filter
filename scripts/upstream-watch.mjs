@@ -31,7 +31,7 @@ const NPM_PACKAGES = {
   opencode: "@opencode/plugin",
   claudeMem: "claude-mem",
 };
-const PACKAGE_VERSION = "0.1.0";
+const PACKAGE_VERSION = "0.1.1";
 const PACKAGE_PASEO_RANGE = ">=0.21.3 <0.22.0";
 const DEFAULT_GITHUB_API_URL = "https://api.github.com";
 

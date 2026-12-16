@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - Added weekly Dependabot updates for `npm` devDependencies and GitHub Actions
   (grouped minor/patch updates, up to 3 open PRs per ecosystem, no auto-merge),
   and enabled Dependabot alerts and security updates in repository settings.
+- Updated dev tooling and CI actions: TypeScript `7.0.2`, `@types/node`
+  `26.6.12`, `actions/checkout` v7, and `actions/setup-node` v7. Tooling/CI
+  and dev-dependency changes only; no runtime plugin behavior change.
 
 ## 0.1.0
 

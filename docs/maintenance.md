@@ -10,7 +10,7 @@ credentials, or automation that calls an LLM is included in the repository.
 
 | Component | Supported / recorded version | Verification status |
 | --- | --- | --- |
-| Plugin package | `0.1.0` | This tagged release. |
+| Plugin package | `0.1.1` | This tagged release. |
 | Paseo | `>=0.21.3 <0.22.0` (from `paseo-plugin.json`) | Latest recorded live verification: `0.21.3` on 2026-12-15. Newer upstream releases are not claimed as live-tested. |
 | OpenCode | `2.5.1` | **Supported provider: OpenCode only.** Latest recorded live verification: `2.5.1` on 2026-12-15; only provider live-tested end-to-end. All other Paseo providers are unsupported and not live-tested. |
 | claude-mem | `17.11.0` baseline in the watcher | Intended/required configuration: `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`. Semantic recall can append `<claude-mem-context>` blocks to user messages as well as system prompts; the companion strips context blocks from both. Live-verified 2026-12-16 with claude-mem `17.11.0` plugin and OpenCode `2.5.1`: gated sessions receive no recalled context while the root control does. |

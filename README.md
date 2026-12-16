@@ -79,8 +79,8 @@ Install or update a tagged release (release validation requires the exact
 example in this file):
 
 ```bash
-paseo plugin install github:mickeiik/claude-mem-paseo-spawn-filter --ref v0.1.0
-paseo plugin update claude-mem-paseo-spawn-filter --ref v0.1.0
+paseo plugin install github:mickeiik/claude-mem-paseo-spawn-filter --ref v0.1.1
+paseo plugin update claude-mem-paseo-spawn-filter --ref v0.1.1
 paseo plugin ls
 paseo plugin logs claude-mem-paseo-spawn-filter
 ```
