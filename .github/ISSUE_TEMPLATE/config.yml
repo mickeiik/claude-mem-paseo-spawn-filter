@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: claude-mem issues
+    url: https://github.com/thedotmack/claude-mem/issues
+    about: Report bugs or ask questions about claude-mem itself.
+  - name: Paseo issues
+    url: https://github.com/getpaseo/paseo/issues
+    about: Report bugs or ask questions about Paseo itself.

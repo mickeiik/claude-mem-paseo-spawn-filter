@@ -56,9 +56,10 @@ owner keeps review, merge, and release gates.
   watcher job needs `issues: write` + `contents: read`; the release job needs
   `contents: write`; agents need only their scoped branch/issue/PR permissions.
 - Schedules: watcher Mondays 03:00 UTC (`0 3 * * 1`) via
-  `.github/workflows/maintenance.yml`; triage after the watcher (for example
-  shortly after 03:00 UTC or on issue updates); live-check on
-  `needs-live-check` label or poll; fix on `needs-fix` label.
+  `.github/workflows/upstream-watch.yml`; CI and release live in
+  `.github/workflows/ci.yml` and `.github/workflows/release.yml`; triage after
+  the watcher (for example shortly after 03:00 UTC or on issue updates);
+  live-check on `needs-live-check` label or poll; fix on `needs-fix` label.
 - Set concurrency limits per fingerprint/PR and runner (one fix and one
   live-check per fingerprint at a time).
 - Give live-check runners isolated temporary `PASEO_HOME`,

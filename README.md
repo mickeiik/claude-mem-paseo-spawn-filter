@@ -166,12 +166,13 @@ Prerequisite: Paseo's global **Enable plugins** setting must be enabled.
 Trust warning: Paseo plugins run unsandboxed with your user privileges; review
 this repository before installing.
 
-Install or upgrade a tagged release (replace `OWNER` with the GitHub repository
-owner; the release workflow requires README to contain the actual
-`github:<owner>/<repo>` before publishing a release):
+Install or upgrade a tagged release (the release workflow requires README to
+contain the actual install source
+`github:mickeiik/claude-mem-paseo-spawn-filter` and a matching
+`--ref v<VERSION>` example):
 
 ```bash
-paseo plugin install github:OWNER/claude-mem-paseo-spawn-filter --ref v0.1.0
+paseo plugin install github:mickeiik/claude-mem-paseo-spawn-filter --ref v0.1.0
 paseo plugin update claude-mem-paseo-spawn-filter --ref v0.1.0
 paseo plugin ls                     # claude-mem-paseo-spawn-filter should show running
 paseo plugin logs claude-mem-paseo-spawn-filter

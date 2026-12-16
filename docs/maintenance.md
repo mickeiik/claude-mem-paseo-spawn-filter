@@ -1,8 +1,9 @@
 # Maintenance
 
-This repository is maintained with a small deterministic upstream watcher, a
-manual live-check checklist, a release workflow, and optional copy-ready agent
-prompts in [`docs/maintenance/LLM/README.md`](maintenance/LLM/README.md). No LLM runner,
+This repository is maintained with a small deterministic upstream watcher,
+focused CI/upstream-watch/release workflows, a manual live-check checklist, and
+optional copy-ready agent prompts in
+[`docs/maintenance/LLM/README.md`](maintenance/LLM/README.md). No LLM runner,
 credentials, or automation that calls an LLM is included in the repository.
 
 ## Version matrix
@@ -43,20 +44,23 @@ runtime guarantee. Paseo, OpenCode, and claude-mem change quickly; treat the
 weekly watcher and live-check checklist as drift detection, not proof of
 compatibility with the latest upstream versions.
 
-## Weekly upstream watcher
+## Workflows and weekly upstream watcher
 
-The single workflow `.github/workflows/maintenance.yml` runs:
+Three focused workflows under `.github/workflows/` run:
 
-- **CI** on pull requests and branch pushes (not tags): `npm ci`,
-  `npm run typecheck`, `npm test`, `sh -n wrapper.sh`, `test -x wrapper.sh`.
-- **Weekly watcher** on `schedule` (`0 3 * * 1`, Mondays 03:00 UTC) and
-  `workflow_dispatch`. It runs `npm ci`, installs the latest
-  `@getpaseo/plugin` with `--no-save --package-lock=false`, runs
-  `npm run typecheck` non-blocking, and records that outcome. It then runs
+- **CI** (`.github/workflows/ci.yml`) on pull requests and branch pushes (not
+  tags): `npm ci`, `npm run typecheck`, `npm test`, `sh -n wrapper.sh`,
+  `test -x wrapper.sh`, plus `git diff --check` and
+  `npm pack --dry-run --json`.
+- **Upstream watch** (`.github/workflows/upstream-watch.yml`) on `schedule`
+  (`0 3 * * 1`, Mondays 03:00 UTC) and `workflow_dispatch`. It runs `npm ci`,
+  installs the latest `@getpaseo/plugin` with `--no-save --package-lock=false`,
+  runs `npm run typecheck` non-blocking, and records that outcome. It then runs
   `node scripts/upstream-watch.mjs` with `GITHUB_TOKEN`, `GITHUB_REPOSITORY`,
   `GITHUB_REPOSITORY_OWNER`, `MAINTENANCE_OWNER` (`${{ vars.MAINTENANCE_OWNER }}`),
-  the latest typecheck outcome, and the workflow run URL.
-- **Release** on a pushed tag matching `v*.*.*`; see the release checklist below.
+  `GITHUB_API_URL`, the latest typecheck outcome, and the workflow run URL.
+- **Release** (`.github/workflows/release.yml`) on a pushed tag matching
+  `v*.*.*`; see the release checklist below.
 
 The watcher (`scripts/upstream-watch.mjs`) uses Node built-ins only, is
 deterministic, and never calls an LLM. It fetches:
@@ -295,11 +299,12 @@ files manually as noted above.
 ## Release checklist and commands
 
 1. **Pre-release corrections.** Before tagging:
-   - replace the README `OWNER` placeholder so the Install section contains the
-     actual `github:<actual repo>` source and a `--ref v<VERSION>` example. The
-     release workflow validates both literal strings in `README.md` and fails
-     before creating a release if the placeholder remains or the ref does not
-     match;
+   - ensure the README Install section contains the actual
+     `github:${GITHUB_REPOSITORY}` source
+     (`github:mickeiik/claude-mem-paseo-spawn-filter` in this repository) and a
+     `--ref v<VERSION>` example. The release workflow validates both literal
+     strings in `README.md` and fails before creating a release if either is
+     missing or the ref does not match;
    - update the version matrix in this document (and the top-level docs where
      relevant) only with recorded evidence;
    - ensure `CHANGELOG.md` has a non-empty `## <VERSION>` section;
@@ -343,7 +348,7 @@ files manually as noted above.
    tag:
 
    ```bash
-   paseo plugin install github:<actual repo> --ref v<VERSION>
+   paseo plugin install github:mickeiik/claude-mem-paseo-spawn-filter --ref v<VERSION>
    paseo plugin update claude-mem-paseo-spawn-filter --ref v<VERSION>
    ```
 

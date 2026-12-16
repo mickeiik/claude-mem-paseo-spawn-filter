@@ -26,3 +26,8 @@ Initial tagged release.
   provider), made generic fail-open notification copy provider-neutral, and
   clarified that OpenCode is the only supported provider and the intended
   claude-mem configuration is `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`.
+- Repository hygiene: split workflows into focused `ci.yml`,
+  `upstream-watch.yml`, and `release.yml` files, added CI whitespace and
+  package dry-run checks, added PR/issue templates and an MIT `LICENSE`, and
+  updated README install source paths to
+  `github:mickeiik/claude-mem-paseo-spawn-filter`.
