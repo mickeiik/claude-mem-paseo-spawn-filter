@@ -16,28 +16,19 @@ credentials, or automation that calls an LLM is included in the repository.
 | claude-mem | `17.11.0` baseline in the watcher | Intended/required configuration: `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`. Semantic recall can append `<claude-mem-context>` blocks to user messages as well as system prompts; the companion strips context blocks from both. Live-verified 2026-12-16 with claude-mem `17.11.0` plugin and OpenCode `2.5.1`: gated sessions receive no recalled context while the root control does. |
 
 **Scope and provider support:** **Supported provider: OpenCode only** (live-tested
-with Paseo `0.21.3` / OpenCode `2.5.1` / claude-mem `17.11.0` plugin). The
-provider adapter layout under `server/providers/` is an internal seam for future
-providers; only OpenCode is implemented and registered now.
-
-This plugin is the Paseo-side support for claude-mem's
-`CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true` behavior. Paseo-spawned agents are
-top-level provider sessions, so claude-mem cannot classify them as native
-subagents and its native skip behavior does not apply to them; this plugin
-supplies that missing Paseo-side enforcement—nothing broader. It is not a
-general memory filter and not an all-provider integration. Using this plugin
-without `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true` does not make sense. Once
-enabled, filtering is unconditional at runtime and does not read or follow
-claude-mem's subagent environment flags; it is the Paseo-side equivalent
-enforcement for a configuration that sets `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`.
-
-All other Paseo providers are unsupported and not live-tested, with no
-provider-specific companion, session-id mapping, or support guarantee. Their
-opens pass through unchanged/fail open unless the plugin's generic
-launchWrap+wrap/discard fallback happens to apply; that generic code path is not
-provider support or a supported feature and applies only when Paseo reports
-`launchWrap` support and the provider's claude-mem client honors
-`CLAUDE_MEM_WORKER_URL` from the launch environment.
+with Paseo `0.21.3` / OpenCode `2.5.1` / claude-mem `17.11.0` plugin);
+`server/providers/` is an internal seam, and only OpenCode is implemented and
+registered now. The required claude-mem configuration is
+`CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`: Paseo-spawned agents are top-level
+sessions, so claude-mem cannot classify them as native subagents and this plugin
+supplies the missing Paseo-side enforcement—nothing broader. Using it without
+that flag does not make sense. Once enabled, filtering is unconditional and does
+not read or follow claude-mem subagent env flags. Other Paseo providers are
+unsupported and not live-tested, with no support guarantee; their opens pass
+through unchanged/fail open unless the internal generic
+launchWrap+wrap/discard fallback happens to apply (Paseo reports `launchWrap`
+support and the provider's claude-mem client honors `CLAUDE_MEM_WORKER_URL`).
+That path is not provider support or a supported feature.
 
 The `requirements.paseo` range in `paseo-plugin.json` is a manifest range, not a
 runtime guarantee. Paseo, OpenCode, and claude-mem change quickly; treat the
