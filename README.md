@@ -181,7 +181,7 @@ unmodified-check cleanup can leave it in place. Plugin data under
 Phase 1 spike done (log-only hooks verified live on Paseo 0.21.3).
 Phase 2 implemented and verified live on the workstation
 (Paseo 0.21.3, 2026-12-15), enabled (`GATE_MODE = "enabled"` in
-`index.server.ts`):
+`server/shared.ts`):
 
 - Registry: persisted under
   `~/.paseo/plugin-data/claude-mem-paseo-spawn-filter/registry.json`; first-hook seed via

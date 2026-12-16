@@ -12,7 +12,7 @@ failure, retry the SAME draft PR (update its existing head branch with a
 follow-up commit from a fresh worktree; do not open a second PR) up to 2
 fix/live-check rounds.
 
-Allowed files only: index.server.ts, wrapper.sh, package.json,
+Allowed files only: index.server.ts, server/**, wrapper.sh, package.json,
 package-lock.json, paseo-plugin.json, README.md, OVERVIEW.md, docs/**, tests/**.
 If the fix requires gate/companion internals (including the byte-identical
 companion file or its protocol/security), workflow changes, secrets,
