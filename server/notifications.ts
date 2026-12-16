@@ -7,27 +7,27 @@ const FAIL_OPEN_NOTIFY_MAX_ENTRIES = 200;
 const FAIL_OPEN_NOTIFICATION_TEXT: Record<string, { title: string; body: string }> = {
   "launchwrap-unknown": {
     title: "claude-mem gate failed open: launch capability unknown",
-    body: "A spawned or background agent opened without the claude-mem gate because its provider's launch-wrap capability is unknown. Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+    body: "A spawned or background agent opened without the claude-mem gate because its provider's launch-wrap capability is unknown. Its claude-mem traffic may be recorded. Check Paseo and provider integration logs and versions.",
   },
   "launchwrap-unsupported": {
     title: "claude-mem gate failed open: provider cannot wrap launches",
-    body: "A spawned or background agent opened without the claude-mem gate because its provider does not support launchWrap. Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+    body: "A spawned or background agent opened without the claude-mem gate because its provider does not support launchWrap. Its claude-mem traffic may be recorded. Check Paseo and provider integration logs and versions.",
   },
   "discard-not-listening": {
     title: "claude-mem gate failed open: discard listener unavailable",
-    body: "A spawned or background agent opened without the claude-mem gate because the local discard listener is not listening. Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+    body: "A spawned or background agent opened without the claude-mem gate because the local discard listener is not listening. Its claude-mem traffic may be recorded. Check Paseo and provider integration logs and versions.",
   },
   "plugin-dir-unavailable": {
     title: "claude-mem gate failed open: plugin wrapper unavailable",
-    body: "A spawned or background agent opened without the claude-mem gate because the plugin directory or wrapper.sh was unavailable. Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+    body: "A spawned or background agent opened without the claude-mem gate because the plugin directory or wrapper.sh was unavailable. Its claude-mem traffic may be recorded. Check Paseo and provider integration logs and versions.",
   },
   "open-before-error": {
     title: "claude-mem gate failed open: open hook error",
-    body: "agent.open.before threw while classifying a Paseo agent, so the open proceeded unchanged (fail-open). Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+    body: "agent.open.before threw while classifying a Paseo agent, so the open proceeded unchanged (fail-open). Its claude-mem traffic may be recorded. Check Paseo and provider integration logs and versions.",
   },
   "unknown-classification": {
     title: "claude-mem gate failed open: agent classification unknown",
-    body: "An agent open could not be classified (no usable labels, registry entry, or snapshot), so it proceeded unchanged (fail-open). Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+    body: "An agent open could not be classified (no usable labels, registry entry, or snapshot), so it proceeded unchanged (fail-open). Its claude-mem traffic may be recorded. Check Paseo and provider integration logs and versions.",
   },
 };
 
@@ -106,7 +106,7 @@ export function createNotifier(server: PluginServerContext) {
       failOpenNotifyAt.set(rateKey, now);
       const text = FAIL_OPEN_NOTIFICATION_TEXT[reason] ?? {
         title: `claude-mem gate failed open: ${reason}`,
-        body: "A spawned or background agent opened without the claude-mem gate (fail-open). Its claude-mem traffic may be recorded. Check Paseo/OpenCode plugin logs and versions.",
+        body: "A spawned or background agent opened without the claude-mem gate (fail-open). Its claude-mem traffic may be recorded. Check Paseo and provider integration logs and versions.",
       };
       void sendPaseoNotification(
         {

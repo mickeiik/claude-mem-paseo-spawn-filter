@@ -10,7 +10,12 @@ revision/attempt.
 Disposable-environment precondition: use only fresh temporary directories for
 PASEO_HOME, OPENCODE_CONFIG_DIR, workspace, and an isolated claude-mem
 worker/data directory. Never use production ~/.paseo, ~/.config/opencode, real
-user workspaces, production worker data, or real secrets. If the required
+user workspaces, production worker data, or real secrets. Set the isolated
+claude-mem environment with `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`; this is the
+supported configuration (the plugin supplies the Paseo-side equivalent
+enforcement for top-level Paseo-spawned/background agents and does not read the
+flag at runtime). OpenCode is the only supported provider for this checklist;
+other Paseo providers are unsupported and not live-tested. If the required
 prerequisites (Paseo CLI/daemon, OpenCode, claude-mem worker, disposable
 provider credentials, expected checkout/ref) are missing, do NOT run in a
 shared environment: post a BLOCKED comment naming the exact missing
@@ -28,12 +33,14 @@ Checklist to run in the disposable environment:
    spawned/background sessions produce no observations, no
    `<claude-mem-context>` is injected, and claude_mem_search /
    claude_mem_timeline / claude_mem_get_observations results are blanked.
-4. Semantic recall guard: run with the default CLAUDE_MEM_SEMANTIC_INJECT
-   unset/false, then repeat with CLAUDE_MEM_SEMANTIC_INJECT=true. claude-mem
-   17.11.0 semantic recall can append `<claude-mem-context>` blocks to user
-   messages as well as system prompts, and the companion strips context blocks
-   from both. Verify no recalled memory reaches a spawned agent while semantic
-   injection is enabled, against a root control that still receives recall.
+4. Semantic recall guard: with the supported configuration
+   CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true, run with the default
+   CLAUDE_MEM_SEMANTIC_INJECT unset/false, then repeat with
+   CLAUDE_MEM_SEMANTIC_INJECT=true. claude-mem 17.11.0 semantic recall can append
+   `<claude-mem-context>` blocks to user messages as well as system prompts, and
+   the companion strips context blocks from both. Verify no recalled memory
+   reaches a spawned agent while semantic injection is enabled, against a root
+   control that still receives recall.
 5. Cleanup/disable/re-enable: disable/remove in temp env, verify cached verdict
    expiry resumes capture, the companion is removed only when
    byte-identical/marker-matching (handle a user-modified copy manually when

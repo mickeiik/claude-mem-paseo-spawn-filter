@@ -2,10 +2,8 @@ import { readFileSync, statSync } from "node:fs";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { connectHostDaemon } from "./host-daemon";
-import type { Heartbeat } from "./listener";
-import type { Notifier } from "./notifications";
-import { HEARTBEAT_TTL_MS, PLUGIN_ID, errorText, log, normalizeId, withTimeout } from "./shared";
+import { HEARTBEAT_TTL_MS, errorText, log, withTimeout } from "../shared";
+import type { ProviderAdapter, ProviderAgentContext, ProviderDependencies } from "./types";
 
 // OpenCode companion plugin (no dedicated server per gated agent). The
 // gate installs the companion into the OpenCode plugins dir and serves
@@ -18,59 +16,8 @@ const REFRESH_TIMEOUT_MS = 3_000;
 const REFRESH_OVERALL_MS = 4_500;
 const REFRESH_FAILED_TTL_MS = 300_000;
 
-export function createCompanionManager(options: {
-  heartbeats: Map<string, Heartbeat>;
-  sendPaseoNotification: Notifier["sendPaseoNotification"];
-}) {
-  const { heartbeats, sendPaseoNotification } = options;
-
-  // --- Plugin directory resolution (for wrapper.sh) ------------------------------
-  let pluginDir: string | null = null;
-  let pluginDirInFlight: Promise<string | null> | null = null;
-
-  function resolvePluginDir(): Promise<string | null> {
-    if (pluginDir) return Promise.resolve(pluginDir);
-    if (pluginDirInFlight) return pluginDirInFlight;
-    pluginDirInFlight = (async () => {
-      const daemon = await connectHostDaemon();
-      if (!daemon) {
-        log("plugin.dir.unavailable", { reason: "host daemon client unavailable" });
-        return null;
-      }
-      try {
-        if (typeof daemon.listPlugins !== "function") {
-          log("plugin.dir.unavailable", { reason: "listPlugins not exposed" });
-          return null;
-        }
-        const plugins = await daemon.listPlugins();
-        const self = Array.isArray(plugins) ? plugins.find((item) => item?.id === PLUGIN_ID) : null;
-        const found = normalizeId(self?.path);
-        if (!found) {
-          log("plugin.dir.missing", {
-            ids: Array.isArray(plugins) ? plugins.map((item) => item?.id ?? null) : [],
-          });
-          return null;
-        }
-        pluginDir = found;
-        log("plugin.dir.resolved", { path: pluginDir, wrapper: join(pluginDir, "wrapper.sh") });
-        void ensureCompanionFile(found).catch(() => {});
-        return pluginDir;
-      } catch (error) {
-        log("plugin.dir.failed", { error: errorText(error) });
-        return null;
-      } finally {
-        await daemon.close?.().catch(() => {});
-      }
-    })().finally(() => {
-      pluginDirInFlight = null;
-    });
-    return pluginDirInFlight;
-  }
-
-  // Start resolving the plugin directory at load so open.before rarely waits.
-  function start() {
-    void resolvePluginDir().catch(() => {});
-  }
+export function createOpenCodeProvider(deps: ProviderDependencies): ProviderAdapter {
+  const { pluginDir, heartbeats, sendPaseoNotification } = deps;
 
   // --- Companion installation + coverage -----------------------------------------
   // No manual steps for the user: on load the gate copies the companion into
@@ -129,8 +76,9 @@ export function createCompanionManager(options: {
   }
 
   function syncCompanionForPluginDir() {
-    if (pluginDir && companionEnsuredForDir !== pluginDir) {
-      void ensureCompanionFile(pluginDir).catch(() => {});
+    const dir = pluginDir.getPluginDir();
+    if (dir && companionEnsuredForDir !== dir) {
+      void ensureCompanionFile(dir).catch(() => {});
     }
   }
 
@@ -247,12 +195,43 @@ export function createCompanionManager(options: {
     return request;
   }
 
-  function getPluginDir(): string | null {
-    return pluginDir;
-  }
+  // --- Session-id mapping learner (agentId -> OpenCode session id)--------------
+  // The companion verdict endpoint answers by OpenCode session id, so the
+  // gate must learn which session belongs to which Paseo agent. By the time
+  // create.after fires, the provider has created and persisted its session,
+  // so a snapshot refresh should already carry runtimeInfo.sessionId; retry
+  // briefly in case it lands a moment later. Detached and bounded: verdict
+  // queries additionally wait for pending mappings (see the listener).
+  const learning = new Set<string>();
 
-  function clearPluginDir() {
-    pluginDir = null;
+  function learnSessionId(agentId: string, paseo: any, context: ProviderAgentContext) {
+    const { registry, lookupSnapshot } = context;
+    if (!agentId || learning.has(agentId)) return;
+    if (registry.get(agentId)?.sessionId) return;
+    learning.add(agentId);
+    void (async () => {
+      try {
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          if (registry.get(agentId)?.sessionId) return;
+          const snap = await lookupSnapshot(paseo, agentId, { bypassCache: true });
+          if (snap.info?.sessionId && registry.setSessionId(agentId, snap.info.sessionId)) {
+            const entry = registry.get(agentId);
+            log("session.mapped", {
+              agentId,
+              sessionId: snap.info.sessionId,
+              gated: (entry?.parentAgentId ?? null) !== null || entry?.background === true,
+              attempts: attempt + 1,
+            });
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      } catch {
+        // Mapping is best-effort; verdicts fail open to not-gated.
+      } finally {
+        learning.delete(agentId);
+      }
+    })();
   }
 
   async function removeCompanion() {
@@ -261,10 +240,11 @@ export function createCompanionManager(options: {
     // the file (ensureCompanionFile) and the wrap fallback covers the
     // brief window. Only delete when the file is still exactly ours.
     try {
-      if (!pluginDir) {
-        const resolved = await withTimeout(resolvePluginDir(), 2_000);
-        if (resolved.kind === "value" && resolved.value) pluginDir = resolved.value;
+      if (!pluginDir.getPluginDir()) {
+        const resolved = await withTimeout(pluginDir.resolvePluginDir(), 2_000);
+        if (resolved.kind === "value" && resolved.value) pluginDir.setPluginDir(resolved.value);
       }
+      const dir = pluginDir.getPluginDir();
       const dest = companionDestPath();
       let existing: string | null = null;
       try {
@@ -277,9 +257,9 @@ export function createCompanionManager(options: {
         // dir never resolved, fall back to the companion's own id marker
         // so cleanup still leaves no residue in the common case.
         let ours = existing.includes('id: "claude-mem-paseo-spawn-filter"');
-        if (pluginDir) {
+        if (dir) {
           try {
-            ours = existing === readFileSync(join(pluginDir, "companion", COMPANION_FILENAME), "utf8");
+            ours = existing === readFileSync(join(dir, "companion", COMPANION_FILENAME), "utf8");
           } catch {
             // Keep the marker-based verdict.
           }
@@ -295,16 +275,18 @@ export function createCompanionManager(options: {
   }
 
   return {
-    start,
-    resolvePluginDir,
-    getPluginDir,
-    clearPluginDir,
-    syncCompanionForPluginDir,
-    companionFileMtime,
+    id: "opencode",
+    verifiedLaunchWrap: true,
+    onPluginDirResolved(dir: string) {
+      void ensureCompanionFile(dir).catch(() => {});
+    },
+    syncForPluginDir: syncCompanionForPluginDir,
     companionCovered,
+    hasCompanionFile: () => companionFileMtime() !== null,
     tryRefreshCover,
-    removeCompanion,
+    observeAgent(agent: any, paseo: any, context: ProviderAgentContext) {
+      learnSessionId(agent.id, paseo, context);
+    },
+    cleanup: removeCompanion,
   };
 }
-
-export type CompanionManager = ReturnType<typeof createCompanionManager>;

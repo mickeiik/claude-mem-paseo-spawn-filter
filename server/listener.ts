@@ -21,10 +21,11 @@ export function createGateListener(options: { registry: Registry; dataDir: strin
   const { registry, dataDir } = options;
 
   // --- Loopback listener: discard sink + companion verdict/hello routes -------
-  // The discard sink serves the wrap+env fallback (non-OpenCode providers and
-  // OpenCode before the companion is loaded). The /gate/* routes serve the
-  // companion: verdicts keyed by OpenCode session id, and heartbeats that
-  // prove which server instances have the companion loaded.
+  // The discard sink serves the wrap+env fallback (OpenCode before the
+  // companion is loaded, and the generic fallback when it applies). The
+  // /gate/* routes serve the OpenCode companion (the only current consumer):
+  // verdicts keyed by OpenCode session id, and heartbeats that prove which
+  // server instances have the companion loaded.
   const discardState: DiscardState = { ready: false, hits: 0, lastError: null };
   const heartbeats = new Map<string, Heartbeat>();
   let discardServer: Server | null = null;

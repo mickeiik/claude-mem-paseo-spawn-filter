@@ -34,12 +34,15 @@ Choose exactly one verdict:
   Do NOT mention the owner. Record `<!-- triage:<fingerprint> -->`.
 - `live-check`: behavior needs runtime verification on the real stack before a
   code change is justified. Add label `needs-live-check` and record the exact
-  live-check checklist from docs/maintenance.md (disposable env, install
-  expected revision/status, root observation, spawned + background suppression
-  / no injected context / blanked claude_mem_* tools, semantic recall guard
-  with CLAUDE_MEM_SEMANTIC_INJECT=true default false, cleanup/disable/re-enable
-  / no process or port left). Do NOT mention the owner. Record
-  `<!-- triage:<fingerprint> -->`.
+  live-check checklist from docs/maintenance.md (disposable env with the
+  supported configuration `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`, OpenCode as
+  the only supported provider, install expected revision/status, root
+  observation, spawned + background suppression / no injected context /
+  blanked claude_mem_* tools, semantic recall guard with
+  `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true` comparing `CLAUDE_MEM_SEMANTIC_INJECT`
+  unset/false vs true and a root control that still receives recall,
+  cleanup/disable/re-enable / no process or port left). Do NOT mention the
+  owner. Record `<!-- triage:<fingerprint> -->`.
 - `needs-human`: ONLY when the change is out-of-scope (gate/companion
   internals, protocol/security, workflow/secrets, destructive data), ambiguous,
   or cannot be assessed. Add label `needs-human`, mention the owner once for

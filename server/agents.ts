@@ -1,9 +1,10 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { CompanionManager } from "./companion";
 import { connectHostDaemon } from "./host-daemon";
 import type { DiscardState } from "./listener";
 import type { Notifier } from "./notifications";
+import type { PluginDirectory } from "./plugin-dir";
+import type { ProviderRegistry } from "./providers/types";
 import type { Registry } from "./registry";
 import {
   DISCARD_HOST,
@@ -58,9 +59,10 @@ export function createAgentController(options: {
   notifier: Notifier;
   discardState: DiscardState;
   isDiscardListening: () => boolean;
-  companion: CompanionManager;
+  pluginDir: PluginDirectory;
+  providers: ProviderRegistry;
 }) {
-  const { registry, notifier, discardState, isDiscardListening, companion } = options;
+  const { registry, notifier, discardState, isDiscardListening, pluginDir, providers } = options;
   const { notifyFailOpenFailure } = notifier;
 
   // Provider launchWrap capability (docs: a wrap for a provider without it
@@ -247,44 +249,6 @@ export function createAgentController(options: {
     }
   }
 
-  // --- Session-id mapping learner (agentId -> OpenCode session id)--------------
-  // The companion verdict endpoint answers by OpenCode session id, so the
-  // gate must learn which session belongs to which Paseo agent. By the time
-  // create.after fires, the provider has created and persisted its session,
-  // so a snapshot refresh should already carry runtimeInfo.sessionId; retry
-  // briefly in case it lands a moment later. Detached and bounded: verdict
-  // queries additionally wait for pending mappings (see the listener).
-  const learning = new Set<string>();
-
-  function learnSessionId(agentId: string, paseo: any) {
-    if (!agentId || learning.has(agentId)) return;
-    if (registry.get(agentId)?.sessionId) return;
-    learning.add(agentId);
-    void (async () => {
-      try {
-        for (let attempt = 0; attempt < 20; attempt += 1) {
-          if (registry.get(agentId)?.sessionId) return;
-          const snap = await lookupSnapshot(paseo, agentId, { bypassCache: true });
-          if (snap.info?.sessionId && registry.setSessionId(agentId, snap.info.sessionId)) {
-            const entry = registry.get(agentId);
-            log("session.mapped", {
-              agentId,
-              sessionId: snap.info.sessionId,
-              gated: (entry?.parentAgentId ?? null) !== null || entry?.background === true,
-              attempts: attempt + 1,
-            });
-            return;
-          }
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-      } catch {
-        // Mapping is best-effort; verdicts fail open to not-gated.
-      } finally {
-        learning.delete(agentId);
-      }
-    })();
-  }
-
   // --- Live agent updates (keeps registry fresh on detach / label changes) -------
   let updatesStarted = false;
 
@@ -373,6 +337,10 @@ export function createAgentController(options: {
     } catch (error) {
       log("registry.record_failed", { error: errorText(error) });
     }
+  }
+
+  function observeAgent(agent: any, paseo: any) {
+    providers.observeAgent(agent, paseo, { registry, lookupSnapshot });
   }
 
   async function classifyOpen(request: any, paseo: any) {
@@ -484,15 +452,17 @@ export function createAgentController(options: {
       return request;
     }
 
+    const providerAdapter = providers.get(request?.provider);
+
     // A wrap on a provider without launchWrap support fails the open, so
-    // for non-OpenCode providers await the (1 s bounded) capability fetch
-    // before deciding; OpenCode is verified capable and never waits here.
-    if (request?.provider && request.provider !== "opencode") {
+    // await the (1 s bounded) capability fetch before deciding unless the
+    // provider is verified launchWrap-capable (OpenCode) and never waits here.
+    if (request?.provider && providerAdapter?.verifiedLaunchWrap !== true) {
       await ensureProviderCaps(paseo);
     } else {
       void ensureProviderCaps(paseo);
     }
-    companion.syncCompanionForPluginDir();
+    providers.syncForPluginDir();
 
     // OpenCode sessions on a companion-covered shared server need no wrap
     // (the companion suppresses capture in-process). With coverage
@@ -502,26 +472,25 @@ export function createAgentController(options: {
     // if that fails does the wrap+env fallback below apply. Tested on
     // OpenCode 2.5.1: servers also reload plugins at prompt time; upstream
     // does not promise restart-free loading.
-    if (request?.provider === "opencode" && companion.companionCovered()) {
+    if (providerAdapter?.companionCovered?.()) {
       log("open.classify", { ...base, action: "companion-covered" });
       return request;
     }
     if (
-      request?.provider === "opencode" &&
-      companion.companionFileMtime() !== null &&
-      (await companion.tryRefreshCover(request?.cwd ?? null, paseo))
+      providerAdapter?.hasCompanionFile?.() &&
+      (await providerAdapter?.tryRefreshCover?.(request?.cwd ?? null, paseo))
     ) {
       log("open.classify", { ...base, action: "companion-covered", viaRefresh: true });
       return request;
     }
 
     // Unknown capability (fetch failed/pending/entry missing) must not
-    // wrap a non-OpenCode provider: a wrap there would fail the open.
-    // Fail open to counted instead. OpenCode is verified launchWrap-capable,
-    // so its existing false check below still applies it normally.
+    // wrap a non-verified provider: a wrap there would fail the open.
+    // Fail open to counted instead. Verified providers (OpenCode) skip
+    // this check, so the existing false check below still applies normally.
     if (
       request?.provider &&
-      request.provider !== "opencode" &&
+      providerAdapter?.verifiedLaunchWrap !== true &&
       launchWrapByProvider?.get(request.provider) !== true
     ) {
       log("open.classify", {
@@ -566,13 +535,13 @@ export function createAgentController(options: {
       return request;
     }
 
-    let dir = companion.getPluginDir();
+    let dir = pluginDir.getPluginDir();
     if (dir && !existsSync(join(dir, "wrapper.sh"))) {
-      companion.clearPluginDir();
+      pluginDir.clearPluginDir();
       dir = null;
     }
     if (!dir) {
-      const resolved = await withTimeout(companion.resolvePluginDir(), PLUGIN_DIR_WAIT_MS);
+      const resolved = await withTimeout(pluginDir.resolvePluginDir(), PLUGIN_DIR_WAIT_MS);
       if (resolved.kind === "value") dir = resolved.value;
     }
     if (!dir) {
@@ -612,7 +581,7 @@ export function createAgentController(options: {
     };
   }
 
-  return { ensureSeeded, ensureAgentUpdates, recordAgent, learnSessionId, classifyOpen };
+  return { ensureSeeded, ensureAgentUpdates, recordAgent, observeAgent, classifyOpen };
 }
 
 export type AgentController = ReturnType<typeof createAgentController>;

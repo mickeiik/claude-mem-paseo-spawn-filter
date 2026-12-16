@@ -1,12 +1,21 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createAgentController } from "./server/agents";
-import { createCompanionManager } from "./server/companion";
 import { createGateListener } from "./server/listener";
 import { createNotifier } from "./server/notifications";
+import { createPluginDirectory } from "./server/plugin-dir";
+import { createProviderRegistry } from "./server/providers";
 import { createRegistry } from "./server/registry";
 import { errorText, log, pluginDataDir, short } from "./server/shared";
 
 // claude-mem Paseo gate — phase 2.
+//
+// Supported provider: OpenCode only. Other Paseo providers are unsupported and
+// not live-tested; they open unchanged/fail open unless the generic launchWrap
+// fallback happens to apply. This plugin is the Paseo-side equivalent
+// enforcement for a claude-mem configuration that sets
+// CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true; it does not read that flag at runtime.
+// The provider adapter layout under server/providers/ is an internal seam; only
+// OpenCode is implemented and registered now.
 //
 // Goal: stop Paseo agents that were *spawned by another agent*
 // (or background helpers) from being counted by claude-mem, while keeping
@@ -31,8 +40,10 @@ import { errorText, log, pluginDataDir, short } from "./server/shared";
 // force. Tested on Paseo 0.21.3 / OpenCode 2.5.1: servers reload plugins at
 // prompt time without a restart; upstream does not promise restart-free
 // loading and OpenCode docs note unwatched local dependencies may need a
-// restart. Non-opencode providers use wrap+env only when launchWrap support
-// is confirmed; otherwise opens fail open unchanged.
+// restart. Unsupported non-OpenCode providers are not claimed supported; the
+// generic wrap+env fallback only applies when launchWrap support is confirmed
+// and the provider's claude-mem client honors the env URL, otherwise opens
+// fail open unchanged.
 //
 // Verified live on Paseo 0.21.3 (2026-12-15 spike + phases 2-3):
 // - agent.create.after / agent.turn.* payloads carry agent.parentAgentId
@@ -55,18 +66,21 @@ export default function contribute(server: PluginServerContext) {
   const listener = createGateListener({ registry, dataDir });
   listener.start();
 
-  const companion = createCompanionManager({
+  const pluginDir = createPluginDirectory();
+  const providers = createProviderRegistry({
+    pluginDir,
     heartbeats: listener.heartbeats,
     sendPaseoNotification: notifier.sendPaseoNotification,
   });
-  companion.start();
+  pluginDir.start();
 
   const agents = createAgentController({
     registry,
     notifier,
     discardState: listener.discardState,
     isDiscardListening: listener.isListening,
-    companion,
+    pluginDir,
+    providers,
   });
 
   server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
@@ -81,7 +95,7 @@ export default function contribute(server: PluginServerContext) {
         workspaceId: agent.workspaceId,
       });
       agents.recordAgent(agent);
-      if (agent.provider === "opencode") agents.learnSessionId(agent.id, paseo);
+      agents.observeAgent(agent, paseo);
     } catch (error) {
       log("create.after.error", { error: errorText(error) });
     }
@@ -124,7 +138,7 @@ export default function contribute(server: PluginServerContext) {
     try {
       log("turn.before", { id: agent.id, parentAgentId: agent.parentAgentId, turnId });
       agents.recordAgent(agent);
-      if (agent.provider === "opencode") agents.learnSessionId(agent.id, paseo);
+      agents.observeAgent(agent, paseo);
     } catch (error) {
       log("turn.before.error", { error: errorText(error) });
     }
@@ -161,6 +175,6 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     await listener.dispose();
-    await companion.removeCompanion();
+    await providers.cleanup();
   };
 }

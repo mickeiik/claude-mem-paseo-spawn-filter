@@ -11,8 +11,32 @@ credentials, or automation that calls an LLM is included in the repository.
 | --- | --- | --- |
 | Plugin package | `0.1.0` | This tagged release. |
 | Paseo | `>=0.21.3 <0.22.0` (from `paseo-plugin.json`) | Latest recorded live verification: `0.21.3` on 2026-12-15. Newer upstream releases are not claimed as live-tested. |
-| OpenCode | `2.5.1` | Latest recorded live verification: `2.5.1` on 2026-12-15; only provider tested end-to-end. |
-| claude-mem | `17.11.0` baseline in the watcher | Semantic recall can append `<claude-mem-context>` blocks to user messages as well as system prompts; the companion strips context blocks from both. Live-verified 2026-12-16 with claude-mem `17.11.0` plugin and OpenCode `2.5.1`: gated sessions receive no recalled context while the root control does. |
+| OpenCode | `2.5.1` | **Supported provider: OpenCode only.** Latest recorded live verification: `2.5.1` on 2026-12-15; only provider live-tested end-to-end. All other Paseo providers are unsupported and not live-tested. |
+| claude-mem | `17.11.0` baseline in the watcher | Intended/required configuration: `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`. Semantic recall can append `<claude-mem-context>` blocks to user messages as well as system prompts; the companion strips context blocks from both. Live-verified 2026-12-16 with claude-mem `17.11.0` plugin and OpenCode `2.5.1`: gated sessions receive no recalled context while the root control does. |
+
+**Scope and provider support:** **Supported provider: OpenCode only** (live-tested
+with Paseo `0.21.3` / OpenCode `2.5.1` / claude-mem `17.11.0` plugin). The
+provider adapter layout under `server/providers/` is an internal seam for future
+providers; only OpenCode is implemented and registered now.
+
+This plugin is the Paseo-side support for claude-mem's
+`CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true` behavior. Paseo-spawned agents are
+top-level provider sessions, so claude-mem cannot classify them as native
+subagents and its native skip behavior does not apply to them; this plugin
+supplies that missing Paseo-side enforcement—nothing broader. It is not a
+general memory filter and not an all-provider integration. Using this plugin
+without `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true` does not make sense. Once
+enabled, filtering is unconditional at runtime and does not read or follow
+claude-mem's subagent environment flags; it is the Paseo-side equivalent
+enforcement for a configuration that sets `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`.
+
+All other Paseo providers are unsupported and not live-tested, with no
+provider-specific companion, session-id mapping, or support guarantee. Their
+opens pass through unchanged/fail open unless the plugin's generic
+launchWrap+wrap/discard fallback happens to apply; that generic code path is not
+provider support or a supported feature and applies only when Paseo reports
+`launchWrap` support and the provider's claude-mem client honors
+`CLAUDE_MEM_WORKER_URL` from the launch environment.
 
 The `requirements.paseo` range in `paseo-plugin.json` is a manifest range, not a
 runtime guarantee. Paseo, OpenCode, and claude-mem change quickly; treat the
@@ -118,8 +142,12 @@ Use this checklist for runtime verification. It matches
    `PASEO_HOME`, `OPENCODE_CONFIG_DIR`, and the test workspace; use an isolated
    claude-mem worker/data directory and disposable provider credentials. Never
    point at production `~/.paseo`, `~/.config/opencode`, real user workspaces,
-   or production worker data. Record paths and clean up processes and temp
-   directories afterward.
+   or production worker data. Set the isolated claude-mem environment with
+   `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true` for the supported configuration (this
+   plugin supplies the Paseo-side equivalent enforcement for top-level
+   Paseo-spawned/background agents and does not read the flag at runtime).
+   OpenCode is the only supported provider for this checklist. Record paths and
+   clean up processes and temp directories afterward.
 2. **Install expected revision.** Install the expected plugin revision in the
    disposable environment (for example `paseo plugin install github:<repo> --ref <ref>`
    or a local checkout install). Confirm `paseo plugin ls --json` shows the
@@ -137,14 +165,17 @@ Use this checklist for runtime verification. It matches
      prompt;
    - `claude_mem_search`, `claude_mem_timeline`, and `claude_mem_get_observations`
      tool results are blanked (`Memory tools are unavailable in this session.`).
-5. **Semantic recall guard.** Run the default check with
-   `CLAUDE_MEM_SEMANTIC_INJECT` unset/false, then repeat with
-   `CLAUDE_MEM_SEMANTIC_INJECT=true` in the disposable environment.
-   claude-mem `17.11.0` semantic recall can append `<claude-mem-context>`
-   blocks to user messages as well as system prompts; the companion strips
-   context blocks from both. Verify that no recalled memory reaches a spawned
-   agent while semantic injection is enabled, against a root control session
-   that still receives recall.
+5. **Semantic recall guard.** Run with the supported configuration
+   `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true` in the disposable claude-mem
+   environment: first with `CLAUDE_MEM_SEMANTIC_INJECT` unset/false, then repeat
+   with `CLAUDE_MEM_SEMANTIC_INJECT=true`. This is the supported configuration
+   because claude-mem cannot classify top-level Paseo-spawned sessions as native
+   subagents, so its native skip behavior does not apply to them; the plugin
+   supplies the Paseo-side equivalent enforcement. claude-mem `17.11.0` semantic
+   recall can append `<claude-mem-context>` blocks to user messages as well as
+   system prompts; the companion strips context blocks from both. Verify that no
+   recalled memory reaches a spawned agent while semantic injection is enabled,
+   against a root control session that still receives recall.
 6. **Cleanup / disable / re-enable.** Disable (and/or remove) the plugin in the
    disposable environment and verify:
    - new sessions capture normally after cached verdicts expire;

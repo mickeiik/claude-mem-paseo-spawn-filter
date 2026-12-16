@@ -3,20 +3,42 @@
 A server-only [Paseo](https://paseo.sh) plugin that stops **Paseo agents spawned by
 another agent** from being counted as independent memory sessions by
 [claude-mem](https://github.com/thedotmack/claude-mem), while keeping agents the
-user launched themselves and sessions outside Paseo unchanged. OpenCode is the
-only provider tested end-to-end; unknown/non-OpenCode providers fail open
-unchanged when `launchWrap` is unavailable or unknown.
+user launched themselves and sessions outside Paseo unchanged. **Supported
+provider: OpenCode only** (see Scope and supported provider).
+
+## Scope and supported provider
+
+**Supported provider: OpenCode only** — live-tested with Paseo 0.21.3 / OpenCode
+2.5.1 / claude-mem 17.11.0 plugin. All other Paseo providers are unsupported and
+not live-tested. The provider adapter layout under `server/providers/` is an
+internal seam for future providers; only OpenCode is implemented and registered
+now.
+
+This plugin is the Paseo-side support for claude-mem's
+`CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true` behavior. Paseo-spawned agents are
+top-level provider sessions, so claude-mem cannot classify them as native
+subagents and its native skip behavior does not apply to them; this plugin
+supplies that missing Paseo-side enforcement—nothing broader. It is not a
+general memory filter and not an all-provider integration. Using this plugin
+without `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true` does not make sense.
+
+Once enabled, filtering is unconditional at runtime and does not read or follow
+claude-mem's subagent environment flags; it is the Paseo-side equivalent
+enforcement for a claude-mem configuration that sets
+`CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`. Installing and enabling the plugin is
+the opt-in; `paseo plugin disable` (or `remove`) is the opt-out.
+
+| Provider | Support status | What this plugin does |
+| --- | --- | --- |
+| OpenCode | **Supported — the only supported provider; live-tested end-to-end** (Paseo 0.21.3 / OpenCode 2.5.1 / claude-mem 17.11.0 plugin). | Auto-installs the OpenCode companion, intercepts capture in-process on companion-covered shared servers via session-id verdicts, strips `<claude-mem-context>` blocks from system prompts and user messages for gated sessions, and blanks `claude_mem_*` tool results. Falls back to the launch-wrap/discard listener when coverage is unproven. |
+| Other Paseo providers | **Unsupported — not live-tested.** No provider-specific companion, session-id mapping, or verification. | Unsupported providers open unchanged/fail open unless the plugin's generic launchWrap+wrap/discard fallback happens to apply: it wraps only when Paseo reports `launchWrap` support and the provider's claude-mem client honors `CLAUDE_MEM_WORKER_URL` from the launch environment. This generic code path is not provider support or a supported feature and carries no support guarantee. |
 
 This is not a claude-mem integration. The proper integrations (the Claude Code
 hooks, the OpenCode plugin) capture tool calls and inject memory from a worker;
 this plugin does neither. Its only job is to keep sessions of agent-spawned Paseo
 agents from reaching the worker at all, so gated agents receive no memory index
-either. It is unconditional by design: it does not follow
-`CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS`, which governs a different layer.
-Installing and enabling it is the opt-in; `paseo plugin disable` (or `remove`) is
-the opt-out. It assumes a claude-mem client integration for the agent's provider
-is already installed and configured on the host (the OpenCode plugin, in the
-tested setup).
+either. It assumes claude-mem's OpenCode plugin is already installed and
+configured on the host.
 
 ## Why
 
@@ -36,25 +58,33 @@ lives here, at the Paseo level, rather than inside a provider.
 ## Semantics
 
 - **Drop** (not counted, no observer cost): Paseo agents with `parentAgentId != null`,
-  and `background` helper agents. This applies end-to-end to OpenCode agents, and
-  to other providers only when Paseo reports launch-wrap support; otherwise those
-  opens fail open unchanged (see Providers).
-- **Keep**: user-launched Paseo agents (roots in the UI), for any provider, and
-  sessions outside Paseo (interactive OpenCode sessions, for example).
+  and `background` helper agents. This is live-tested end-to-end only for
+  OpenCode agents; all other Paseo providers are unsupported and not
+  live-tested, and their opens pass through unchanged/fail open unless the
+  generic launchWrap fallback happens to apply (see Scope and supported
+  provider).
+- **Keep**: user-launched Paseo agents (roots in the UI), whichever provider
+  they use (their opens are left unchanged), and sessions outside Paseo
+  (interactive OpenCode sessions, for example).
 - **Not an integration**: it captures nothing and injects nothing. Gated agents
   also receive no memory index, because their claude-mem traffic is discarded
   locally (companion interception on the shared server, or the discard
   listener under the launch wrap) instead of reaching the worker.
-- **Unconditional**: it does not follow `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` or
-  `CLAUDE_MEM_SKIP_AGENT_TYPES`, which govern native subagent observations at a
-  different layer. Installing and enabling the plugin is the opt-in;
-  `paseo plugin disable` (or `remove`) is the opt-out.
-- **Providers**: OpenCode is the only provider tested end-to-end (Paseo 0.21.3 /
-  OpenCode 2.5.1, 2026-12-15). For unknown/non-OpenCode providers this plugin
-  fails open unchanged when `launchWrap` support is unavailable or unknown; it
-  only wraps when Paseo reports `launchWrap` support, and that provider's
-  claude-mem client must take the worker URL from the environment. Other
-  providers are not live-tested.
+- **Unconditional at runtime**: the plugin does not read or follow claude-mem
+  subagent environment flags (`CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT`,
+  `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS`, `CLAUDE_MEM_SKIP_AGENT_TYPES`). It is
+  the Paseo-side equivalent enforcement for a claude-mem configuration that
+  sets `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`; installing and enabling the
+  plugin is the opt-in and `paseo plugin disable` (or `remove`) is the opt-out.
+- **Providers**: **Supported provider: OpenCode only** (live-tested with Paseo
+  0.21.3 / OpenCode 2.5.1 / claude-mem 17.11.0 plugin). All other Paseo providers
+  are unsupported and not live-tested, with no support guarantee. The generic
+  wrap+env fallback may exist in code and can only apply when Paseo reports
+  `launchWrap` support and that provider's claude-mem client honors
+  `CLAUDE_MEM_WORKER_URL` from the launch environment; otherwise unsupported
+  providers open unchanged/fail open. The generic path is not provider support
+  or a supported feature. `server/providers/` is an internal adapter seam for
+  future providers; only OpenCode is implemented and registered now.
 - **OpenCode companion (automatic)**: for the opencode provider, this plugin
   automatically installs a small companion plugin
   (`companion/claude-mem-paseo-spawn-filter.js`) into the OpenCode plugins
@@ -117,13 +147,15 @@ dropped even after detach, because their `background` flag is fixed at creation.
      endpoint by OpenCode session id (mapping learned from snapshots at
      `create.after`), fakes `200 {}` for capture posts, strips memory-context
      blocks, and blanks `claude_mem_*` tool results for gated sessions.
-   - **Otherwise (when `launchWrap` is supported):** return a launch **wrap**
-     (transparent exec script) plus `env.CLAUDE_MEM_WORKER_URL` pointing at a
-     discard listener the plugin runs on loopback. A supporting provider starts
-     the wrapped session separately (verified with OpenCode, which gives it a
-     dedicated server carrying the hook env), so the claude-mem client inside
-     spawned agents posts to nowhere: not counted, and not memory-fed either.
-     Providers without confirmed `launchWrap` support fail open unchanged.
+   - **Otherwise (generic wrap+env fallback, when applicable):** return a launch
+     **wrap** (transparent exec script) plus `env.CLAUDE_MEM_WORKER_URL` pointing
+     at a discard listener the plugin runs on loopback. OpenCode starts the
+     wrapped session separately (a dedicated server carrying the hook env), so
+     the claude-mem client inside spawned agents posts to nowhere: not counted,
+     and not memory-fed either. For unsupported providers this generic path is
+     not a supported feature: it can only apply when Paseo reports `launchWrap`
+     support and the provider's claude-mem client honors the env URL; otherwise
+     opens pass through unchanged (fail-open), with no support guarantee.
    Roots open unwrapped, unchanged.
 3. Fail-open everywhere: unknown classification → unchanged request (counts
    normally). Rollout was log-only first, then enabled (see Status).
@@ -222,11 +254,13 @@ Phase 2 implemented and verified live on the workstation
   carried over (677 agents loaded at startup), the plugin was reinstalled, and a
   spawned test agent re-verified the gating (wrap+env, discard hits including
   observations, no CT 124 row) before being archived. README and OVERVIEW.md now
-  state explicitly that this is not a claude-mem integration, that it is
-  unconditional (it does not follow the subagent skip settings), and that it is
-  designed at the Paseo level with OpenCode as the only end-to-end tested
-  provider; unknown/non-OpenCode providers fail open unchanged unless
-  `launchWrap` support is confirmed.
+  state explicitly that this is not a claude-mem integration, that it is the
+  Paseo-side equivalent enforcement for a claude-mem configuration that sets
+  `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true` (filtering is unconditional at runtime
+  and does not read or follow claude-mem subagent env flags), and that the
+  supported provider is OpenCode only; other providers are unsupported and not
+  live-tested, opening unchanged/fail open unless the internal generic fallback
+  happens to apply.
 - Phase 3 (companion, shipped): for OpenCode, the auto-installed companion
   suppresses capture in-process on the shared server (loopback verdicts by
   session id; agent→session mapping learned from snapshots at

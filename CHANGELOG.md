@@ -6,7 +6,7 @@ Initial tagged release.
 
 - Paseo server plugin that gates sessions of agent-spawned and background
   agents, with an OpenCode companion for shared-server suppression and a
-  launch-wrap/discard-listener fallback for other cases.
+  launch-wrap/discard-listener fallback when companion coverage is not proven.
 - Lean maintenance workflow and weekly upstream watcher tracking Paseo,
   OpenCode, and claude-mem via one rolling `upstream-watch` issue.
 - Maintenance documentation, including a retirement runbook and copy-ready
@@ -21,3 +21,8 @@ Initial tagged release.
 - Companion fix: strip `<claude-mem-context>` blocks from gated session user
   messages in the OpenCode `context` hook (including later plugin mutations),
   not only from system prompts, closing the semantic-recall leak.
+- Extracted OpenCode-specific behavior behind an internal provider adapter seam
+  under `server/providers/` (OpenCode remains the only implemented and supported
+  provider), made generic fail-open notification copy provider-neutral, and
+  clarified that OpenCode is the only supported provider and the intended
+  claude-mem configuration is `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT=true`.
