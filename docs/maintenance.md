@@ -68,8 +68,11 @@ deterministic, and never calls an LLM. It fetches:
 The report records version, `gitHead`/commit SHA when available, release URL,
 release title, and a short release-note excerpt. Fetch or parse errors fail the
 step; failures are never treated as unchanged/success. The watcher keeps no
-baseline file in the repository, uses no Dependabot configuration, no external
-dead-man switch, and no per-release issues.
+baseline file in the repository, no external dead-man switch, and no
+per-release issues. The weekly watcher handles Paseo, OpenCode, and claude-mem
+upstream contracts; Dependabot is configured separately (see
+[Dependency updates](#dependency-updates)) for weekly devDependency and GitHub
+Actions updates.
 
 ### Rolling issue, marker, and owner mention
 
@@ -126,6 +129,14 @@ fails on fetch/parse errors.
 workflows in public repositories after 60 days of repository inactivity. Keep
 the repository active (or private), or check the Actions tab monthly and use
 `workflow_dispatch` if needed.
+
+### Dependency updates
+
+Dependabot (`.github/dependabot.yml`) handles weekly `npm` devDependency and
+GitHub Actions updates (Mondays 03:00 UTC), grouping minor/patch updates, with
+at most 3 open pull requests per ecosystem and no auto-merge. Dependabot alerts
+and security updates are enabled in repository settings. Dependency pull
+requests go through CI and human review/merge; releases remain tag-driven.
 
 ## Live-check checklist (Prompt 2)
 

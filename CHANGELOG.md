@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Added weekly Dependabot updates for `npm` devDependencies and GitHub Actions
+  (grouped minor/patch updates, up to 3 open PRs per ecosystem, no auto-merge),
+  and enabled Dependabot alerts and security updates in repository settings.
+
 ## 0.1.0
 
 Initial tagged release.

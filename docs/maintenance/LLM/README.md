@@ -68,5 +68,9 @@ owner keeps review, merge, and release gates.
   secrets and redact all evidence.
 - Keep `DRY_RUN=1 node scripts/upstream-watch.mjs` as a local validation check;
   verify the rolling issue marker matches the format above.
+- Dependabot alerts and security updates are enabled in repository settings;
+  `.github/dependabot.yml` handles weekly devDependency and GitHub Actions
+  updates separately from the upstream watcher (manual owner merge, no
+  auto-merge).
 - Owner review/merge/release gate stays human: agents never merge, tag,
   release, or push main.
