@@ -42,6 +42,17 @@ describe("companion", { concurrency: false }, () => {
   const toolHooks = {};
   let flipGated2 = false;
 
+  // Models OpenCode's post-context-hook `messages = messages.map(qCH)`
+  // normalization, which builds a fresh array with cloned messages/parts.
+  const normalizeHostMessages = (event) => {
+    event.messages = event.messages.map((message) => ({
+      ...message,
+      content: Array.isArray(message.content)
+        ? message.content.map((part) => ({ ...part }))
+        : message.content,
+    }));
+  };
+
   async function closeGate() {
     if (!gate || !gate.listening) return;
     await new Promise((resolve) => {
@@ -257,6 +268,214 @@ describe("companion", { concurrency: false }, () => {
     await hooks.context({ sessionID: "ses_root", system: rootSystem });
     assert.equal(rootSystem.length, 2, "root context untouched");
     console.log("PASS context strip gated-only");
+  });
+
+  test("strips memory context from message content arrays for gated sessions only", async () => {
+    const gatedEvent = {
+      sessionID: "ses_gated",
+      system: [{ type: "text", text: "base prompt" }],
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "user question" },
+            { type: "image", url: "keep-me" },
+            { type: "text", text: "<claude-mem-context>\nSEMANTIC RECALL\n</claude-mem-context>" },
+          ],
+        },
+      ],
+    };
+    await hooks.context(gatedEvent);
+    assert.equal(gatedEvent.messages[0].content.length, 2, "memory part stripped for gated");
+    assert.equal(gatedEvent.messages[0].content[0].text, "user question");
+    assert.equal(gatedEvent.messages[0].content[1].url, "keep-me");
+    const rootEvent = {
+      sessionID: "ses_root",
+      system: [{ type: "text", text: "base prompt" }],
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "user question" },
+            { type: "image", url: "keep-me" },
+            { type: "text", text: "<claude-mem-context>\nSEMANTIC RECALL\n</claude-mem-context>" },
+          ],
+        },
+      ],
+    };
+    await hooks.context(rootEvent);
+    assert.equal(rootEvent.messages[0].content.length, 3, "root message content untouched");
+    console.log("PASS context message array strip gated-only");
+  });
+
+  test("strips memory context blocks from string message content for gated sessions only", async () => {
+    const gatedEvent = {
+      sessionID: "ses_gated",
+      system: [{ type: "text", text: "base prompt" }],
+      messages: [
+        {
+          role: "user",
+          content: "USER TEXT\n\n<claude-mem-context>\nSEMANTIC RECALL\n</claude-mem-context>",
+        },
+        { role: "assistant", content: "assistant reply" },
+      ],
+    };
+    await hooks.context(gatedEvent);
+    assert.equal(gatedEvent.messages[0].content, "USER TEXT", "memory block stripped, user text kept");
+    assert.equal(gatedEvent.messages[1].content, "assistant reply", "other message untouched");
+    const rootEvent = {
+      sessionID: "ses_root",
+      system: [{ type: "text", text: "base prompt" }],
+      messages: [
+        {
+          role: "user",
+          content: "USER TEXT\n\n<claude-mem-context>\nSEMANTIC RECALL\n</claude-mem-context>",
+        },
+      ],
+    };
+    await hooks.context(rootEvent);
+    assert.match(rootEvent.messages[0].content, /<claude-mem-context>/, "root message untouched");
+    console.log("PASS context string message strip gated-only");
+  });
+
+  test("message filter sanitizes memory parts assigned after context hook", async () => {
+    const gatedEvent = {
+      sessionID: "ses_gated",
+      system: [{ type: "text", text: "base prompt" }],
+      messages: [{ role: "user", content: [{ type: "text", text: "user question" }] }],
+    };
+    await hooks.context(gatedEvent);
+    const updatedMessage = {
+      ...gatedEvent.messages[0],
+      content: [
+        ...gatedEvent.messages[0].content,
+        { type: "text", text: "<claude-mem-context>\nLATE SEMANTIC RECALL\n</claude-mem-context>" },
+      ],
+    };
+    gatedEvent.messages[0] = updatedMessage;
+    const storedGated = gatedEvent.messages[0];
+    assert.equal(storedGated.content.length, 1, "late memory part sanitized for gated");
+    assert.equal(storedGated.content[0].text, "user question");
+    assert.doesNotMatch(JSON.stringify(gatedEvent.messages), /claude-mem-context/);
+
+    const rootEvent = {
+      sessionID: "ses_root",
+      system: [{ type: "text", text: "base prompt" }],
+      messages: [{ role: "user", content: [{ type: "text", text: "user question" }] }],
+    };
+    await hooks.context(rootEvent);
+    const rootUpdatedMessage = {
+      ...rootEvent.messages[0],
+      content: [
+        ...rootEvent.messages[0].content,
+        { type: "text", text: "<claude-mem-context>\nROOT RECALL\n</claude-mem-context>" },
+      ],
+    };
+    rootEvent.messages[0] = rootUpdatedMessage;
+    assert.equal(rootEvent.messages[0].content.length, 2, "root keeps injected content");
+    assert.match(JSON.stringify(rootEvent.messages), /ROOT RECALL/);
+    console.log("PASS message filter (before-order)");
+  });
+
+  test("message filter survives host map replacement and late array injection", async () => {
+    const gatedEvent = {
+      sessionID: "ses_gated",
+      system: [{ type: "text", text: "base prompt" }],
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "user question" },
+            { type: "image", url: "keep-me" },
+          ],
+        },
+      ],
+    };
+    await hooks.context(gatedEvent);
+    normalizeHostMessages(gatedEvent);
+    const gatedMessages = gatedEvent.messages;
+    const gatedIndex = gatedMessages.length - 1;
+    gatedMessages[gatedIndex] = {
+      ...gatedMessages[gatedIndex],
+      content: [
+        ...gatedMessages[gatedIndex].content,
+        { type: "text", text: "<claude-mem-context>\nHOST REPLACEMENT RECALL\n</claude-mem-context>" },
+      ],
+    };
+    normalizeHostMessages(gatedEvent);
+    const storedGated = gatedEvent.messages[0];
+    assert.equal(storedGated.content.length, 2, "memory part stripped after host replacement");
+    assert.equal(storedGated.content[0].text, "user question");
+    assert.equal(storedGated.content[1].url, "keep-me");
+    assert.doesNotMatch(JSON.stringify(gatedEvent.messages), /claude-mem-context/);
+
+    const rootEvent = {
+      sessionID: "ses_root",
+      system: [{ type: "text", text: "base prompt" }],
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "user question" },
+            { type: "image", url: "keep-me" },
+          ],
+        },
+      ],
+    };
+    await hooks.context(rootEvent);
+    normalizeHostMessages(rootEvent);
+    const rootMessages = rootEvent.messages;
+    const rootIndex = rootMessages.length - 1;
+    rootMessages[rootIndex] = {
+      ...rootMessages[rootIndex],
+      content: [
+        ...rootMessages[rootIndex].content,
+        { type: "text", text: "<claude-mem-context>\nROOT RECALL\n</claude-mem-context>" },
+      ],
+    };
+    normalizeHostMessages(rootEvent);
+    assert.equal(rootEvent.messages[0].content.length, 3, "root keeps injected content after host replacement");
+    assert.match(JSON.stringify(rootEvent.messages), /ROOT RECALL/);
+    console.log("PASS host replacement array injection filtered gated-only");
+  });
+
+  test("message filter survives host map replacement and late string injection", async () => {
+    const gatedEvent = {
+      sessionID: "ses_gated",
+      system: [{ type: "text", text: "base prompt" }],
+      messages: [{ role: "user", content: "  USER TEXT  \n" }],
+    };
+    await hooks.context(gatedEvent);
+    normalizeHostMessages(gatedEvent);
+    const gatedMessages = gatedEvent.messages;
+    gatedMessages[0] = {
+      ...gatedMessages[0],
+      content: `${gatedMessages[0].content}\n\n<claude-mem-context>\nSTRING HOST RECALL\n</claude-mem-context>`,
+    };
+    normalizeHostMessages(gatedEvent);
+    assert.equal(
+      gatedEvent.messages[0].content,
+      "  USER TEXT  \n",
+      "string block + separator stripped, user whitespace preserved",
+    );
+    assert.doesNotMatch(JSON.stringify(gatedEvent.messages), /claude-mem-context/);
+
+    const rootEvent = {
+      sessionID: "ses_root",
+      system: [{ type: "text", text: "base prompt" }],
+      messages: [{ role: "user", content: "  USER TEXT  \n" }],
+    };
+    await hooks.context(rootEvent);
+    normalizeHostMessages(rootEvent);
+    const rootMessages = rootEvent.messages;
+    rootMessages[0] = {
+      ...rootMessages[0],
+      content: `${rootMessages[0].content}\n\n<claude-mem-context>\nROOT RECALL\n</claude-mem-context>`,
+    };
+    normalizeHostMessages(rootEvent);
+    assert.match(rootEvent.messages[0].content, /ROOT RECALL/, "root keeps injected string block");
+    assert.ok(rootEvent.messages[0].content.startsWith("  USER TEXT  \n"));
+    console.log("PASS host replacement string injection filtered gated-only");
   });
 
   test("prompt hook primes verdict cache", async () => {

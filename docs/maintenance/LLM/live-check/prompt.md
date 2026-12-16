@@ -30,9 +30,10 @@ Checklist to run in the disposable environment:
    claude_mem_timeline / claude_mem_get_observations results are blanked.
 4. Semantic recall guard: run with the default CLAUDE_MEM_SEMANTIC_INJECT
    unset/false, then repeat with CLAUDE_MEM_SEMANTIC_INJECT=true. claude-mem
-   17.11.0 beta semantic recall appends recalled text to user messages while
-   the companion strips system messages only; this is code-confirmed, not
-   live-tested. Record whether any recalled memory reaches a spawned agent.
+   17.11.0 semantic recall can append `<claude-mem-context>` blocks to user
+   messages as well as system prompts, and the companion strips context blocks
+   from both. Verify no recalled memory reaches a spawned agent while semantic
+   injection is enabled, against a root control that still receives recall.
 5. Cleanup/disable/re-enable: disable/remove in temp env, verify cached verdict
    expiry resumes capture, the companion is removed only when
    byte-identical/marker-matching (handle a user-modified copy manually when

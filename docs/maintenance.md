@@ -12,7 +12,7 @@ credentials, or automation that calls an LLM is included in the repository.
 | Plugin package | `0.1.0` | This tagged release. |
 | Paseo | `>=0.21.3 <0.22.0` (from `paseo-plugin.json`) | Latest recorded live verification: `0.21.3` on 2026-12-15. Newer upstream releases are not claimed as live-tested. |
 | OpenCode | `2.5.1` | Latest recorded live verification: `2.5.1` on 2026-12-15; only provider tested end-to-end. |
-| claude-mem | `17.11.0` baseline in the watcher | Semantic-recall behavior below is code-confirmed for `17.11.0` beta, not live-tested. |
+| claude-mem | `17.11.0` baseline in the watcher | Semantic recall can append `<claude-mem-context>` blocks to user messages as well as system prompts; the companion strips context blocks from both. Live-verified 2026-12-16 with claude-mem `17.11.0` plugin and OpenCode `2.5.1`: gated sessions receive no recalled context while the root control does. |
 
 The `requirements.paseo` range in `paseo-plugin.json` is a manifest range, not a
 runtime guarantee. Paseo, OpenCode, and claude-mem change quickly; treat the
@@ -140,11 +140,11 @@ Use this checklist for runtime verification. It matches
 5. **Semantic recall guard.** Run the default check with
    `CLAUDE_MEM_SEMANTIC_INJECT` unset/false, then repeat with
    `CLAUDE_MEM_SEMANTIC_INJECT=true` in the disposable environment.
-   claude-mem `17.11.0` beta semantic recall appends recalled text to **user**
-   messages, while the companion only strips the `<claude-mem-context>` block
-   from **system** prompts. This is code-confirmed, not live-tested; record
-   whether any recalled memory reaches a spawned agent when semantic injection
-   is enabled.
+   claude-mem `17.11.0` semantic recall can append `<claude-mem-context>`
+   blocks to user messages as well as system prompts; the companion strips
+   context blocks from both. Verify that no recalled memory reaches a spawned
+   agent while semantic injection is enabled, against a root control session
+   that still receives recall.
 6. **Cleanup / disable / re-enable.** Disable (and/or remove) the plugin in the
    disposable environment and verify:
    - new sessions capture normally after cached verdicts expire;

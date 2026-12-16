@@ -18,3 +18,6 @@ Initial tagged release.
   limits, tested versions, companion cleanup limits, and plugin-data
   retention.
 - Bounded Paseo compatibility range: `>=0.21.3 <0.22.0`.
+- Companion fix: strip `<claude-mem-context>` blocks from gated session user
+  messages in the OpenCode `context` hook (including later plugin mutations),
+  not only from system prompts, closing the semantic-recall leak.

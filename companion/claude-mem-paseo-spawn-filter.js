@@ -5,8 +5,9 @@
 // plugin's loopback verdict endpoint whether a session belongs to a Paseo
 // agent spawned by another agent (or a background helper). For gated
 // sessions it makes the claude-mem plugin's capture succeed silently
-// (fake 200 {}) and strips the injected memory-context block, so nothing
-// reaches the worker and no memory is fed back — the same semantics the
+// (fake 200 {}) and strips injected memory-context blocks from system
+// prompts and user messages, so nothing reaches the worker and no memory
+// is fed back — the same semantics the
 // launch-wrap discard path provides, without a dedicated server per agent.
 // Suppressed posts are buffered (bounded, per agent): if the verdict flips
 // to not-gated (detach + reload), the buffer flushes to the worker in
@@ -33,9 +34,14 @@ const CAPTURE_PATHS = new Set([
   "/api/sessions/summarize",
 ]);
 // Context fetches carry no session id (cwd only), so they are not
-// fetch-filtered; the context-hook strip/proxy below keeps the memory
-// block out of gated system prompts.
+// fetch-filtered; the context-hook strip/proxy below keeps memory blocks
+// out of gated system prompts and user messages.
 const MEMORY_CONTEXT_OPEN = "<claude-mem-context>";
+// Match a complete block plus the up-to-two newlines claude-mem inserts as a
+// separator when appending to string content, so user whitespace is preserved.
+const MEMORY_CONTEXT_BLOCK_RE = /(?:\r?\n){0,2}<claude-mem-context>[\s\S]*?<\/claude-mem-context>/g;
+const MESSAGE_FILTERED = Symbol.for("claude-mem-paseo-spawn-filter:message-filter");
+const MESSAGE_ACCESSOR = Symbol.for("claude-mem-paseo-spawn-filter:message-accessor");
 const HELLO_INTERVAL_MS = 15_000;
 const VERDICT_TIMEOUT_MS = 2_500;
 // Verdicts expire: if the gate is disabled/removed, cached "gated" verdicts
@@ -400,11 +406,114 @@ export default {
       // After-order: the tagged part is already pushed, remove it.
       // Before-order: wrap the shared system array so a later push of a
       // tagged part (by the claude-mem plugin's own context hook) is
-      // swallowed.
+      // swallowed. OpenCode's session-hook runner replaces event.messages
+      // with a fresh mapped array after every context hook, which would
+      // discard a proxy stored only as the property value; define an
+      // accessor on the event so each replacement is sanitized and wrapped
+      // again before claude-mem reads it. The message proxy sanitizes
+      // existing blocks on read/assignment as well.
       const isMemoryPart = (part) =>
         part?.type === "text" &&
         typeof part.text === "string" &&
         part.text.startsWith(MEMORY_CONTEXT_OPEN);
+      const stripMemoryBlocks = (text) => {
+        if (typeof text !== "string" || !text.includes(MEMORY_CONTEXT_OPEN)) return text;
+        return text.replace(MEMORY_CONTEXT_BLOCK_RE, "");
+      };
+      const sanitizeMessage = (message) => {
+        if (!message || typeof message !== "object") return message;
+        const content = message.content;
+        if (typeof content === "string") {
+          const stripped = stripMemoryBlocks(content);
+          if (stripped !== content) message.content = stripped;
+          return message;
+        }
+        if (!Array.isArray(content)) return message;
+        for (let i = content.length - 1; i >= 0; i -= 1) {
+          const part = content[i];
+          if (isMemoryPart(part)) {
+            content.splice(i, 1);
+            continue;
+          }
+          if (
+            part?.type === "text" &&
+            typeof part.text === "string" &&
+            part.text.includes(MEMORY_CONTEXT_OPEN)
+          ) {
+            const stripped = stripMemoryBlocks(part.text);
+            if (stripped !== part.text) {
+              if (stripped) part.text = stripped;
+              else content.splice(i, 1);
+            }
+          }
+        }
+        return message;
+      };
+      const isIndexProp = (prop) => typeof prop === "string" && /^(?:0|[1-9]\d*)$/.test(prop);
+      const installMessageFilter = (messages) => {
+        if (messages[MESSAGE_FILTERED]) return messages;
+        const proxy = new Proxy(messages, {
+          get(target, prop, receiver) {
+            if (prop === "push") {
+              return (...items) =>
+                Array.prototype.push.apply(
+                  target,
+                  items.map((message) => sanitizeMessage(message)),
+                );
+            }
+            if (isIndexProp(prop)) {
+              return sanitizeMessage(Reflect.get(target, prop, receiver));
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(proxy) : value;
+          },
+          set(target, prop, value) {
+            if (isIndexProp(prop)) sanitizeMessage(value);
+            return Reflect.set(target, prop, value);
+          },
+        });
+        try {
+          Object.defineProperty(proxy, MESSAGE_FILTERED, { value: true });
+        } catch {
+          // Non-extensible array: proxy still filters reads/writes.
+        }
+        return proxy;
+      };
+      const installMessagesAccessor = (event, initialMessages) => {
+        const existing = Object.getOwnPropertyDescriptor(event, "messages");
+        if (existing?.get?.[MESSAGE_ACCESSOR]) {
+          if (Array.isArray(event.messages)) {
+            for (const message of event.messages) sanitizeMessage(message);
+          }
+          return;
+        }
+        const sanitizeAll = (messages) => {
+          if (!Array.isArray(messages)) return messages;
+          for (const message of messages) sanitizeMessage(message);
+          return installMessageFilter(messages);
+        };
+        let current = sanitizeAll(initialMessages);
+        const get = () => current;
+        const set = (next) => {
+          current = sanitizeAll(next);
+        };
+        Object.defineProperty(get, MESSAGE_ACCESSOR, { value: true });
+        try {
+          Object.defineProperty(event, "messages", {
+            configurable: true,
+            enumerable: true,
+            get,
+            set,
+          });
+        } catch {
+          // Non-configurable event: fall back to wrapping the value directly.
+          try {
+            event.messages = current;
+          } catch {
+            // Leave untouched; fail open.
+          }
+        }
+      };
       const installPushFilter = (system) => {
         if (system.__spawnFilterProxy) return system;
         const proxy = new Proxy(system, {
@@ -429,12 +538,20 @@ export default {
       };
       await register(() =>
         sessionHook("context", async (event) => {
-          if (!event?.sessionID || !Array.isArray(event.system)) return;
+          if (!event?.sessionID) return;
+          const hasSystem = Array.isArray(event.system);
+          const hasMessages = Array.isArray(event.messages);
+          if (!hasSystem && !hasMessages) return;
           if (!(await verdictFor(event.sessionID))) return;
-          for (let i = event.system.length - 1; i >= 0; i -= 1) {
-            if (isMemoryPart(event.system[i])) event.system.splice(i, 1);
+          if (hasSystem) {
+            for (let i = event.system.length - 1; i >= 0; i -= 1) {
+              if (isMemoryPart(event.system[i])) event.system.splice(i, 1);
+            }
+            event.system = installPushFilter(event.system);
           }
-          event.system = installPushFilter(event.system);
+          if (hasMessages) {
+            installMessagesAccessor(event, event.messages);
+          }
         }),
       );
     }
