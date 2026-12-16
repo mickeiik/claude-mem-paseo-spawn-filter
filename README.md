@@ -270,9 +270,7 @@ Phase 2 implemented and verified live on the workstation
   2026-12-15: wrap fallback with zero CT 124 rows before companion load; a
   gated scratch session completed tool work with zero CT 124 rows, no
   memory-context block visible to the agent, and blanked `claude_mem_search`
-  results, while unseeded sessions recorded normally. A
-  wrapper-around-claude-mem alternative was also live-proven and
-  deliberately not shipped (prototype in git history, commit `ead7dbd`).
+  results, while unseeded sessions recorded normally.
 - Hot reload: tested on Paseo 0.21.3 / OpenCode 2.5.1, plugin loading was lazy
   per prompt — a running OpenCode 2.5.1 server picked up added/replaced plugin
   files at the next prompt without restarting OpenCode or Paseo. Upstream does
