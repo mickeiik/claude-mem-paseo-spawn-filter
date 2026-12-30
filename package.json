@@ -1,7 +1,7 @@
 {
   "name": "claude-mem-paseo-spawn-filter",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.2.2",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",
@@ -16,7 +16,7 @@
     "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/*.test.mjs"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.21.6",
+    "@getpaseo/plugin": "0.23.2",
     "@types/node": "^26.6.12",
     "typescript": "^7.1.2",
     "zod": "^4.4.3"

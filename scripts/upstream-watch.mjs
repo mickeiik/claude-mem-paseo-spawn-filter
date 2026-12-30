@@ -11,6 +11,7 @@
 // without any GitHub read/write calls for issues (upstream fetches still run).
 
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -31,8 +32,10 @@ const NPM_PACKAGES = {
   opencode: "@opencode/plugin",
   claudeMem: "claude-mem",
 };
-const PACKAGE_VERSION = "0.2.1";
-const PACKAGE_PASEO_RANGE = ">=0.21.3 <0.22.0";
+const PACKAGE_VERSION = "0.2.2";
+const PACKAGE_PASEO_RANGE = JSON.parse(
+  readFileSync(new URL("../paseo-plugin.json", import.meta.url), "utf8"),
+).requirements.paseo;
 const DEFAULT_GITHUB_API_URL = "https://api.github.com";
 
 export const SEMVER_V_TAG = /^v\d+\.\d+\.\d+$/;

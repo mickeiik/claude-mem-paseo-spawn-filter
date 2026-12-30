@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.2
+
+- Remove the Paseo manifest upper bound: `requirements.paseo` is now
+  `>=0.21.3`, so Paseo `0.22+` (including `0.23`) no longer rejects the plugin
+  at install/update time. The range is a minimum verified baseline, not an
+  upper-bounded compatibility claim.
+- Update the `@getpaseo/plugin` dev dependency to `0.23.2` and typecheck/test
+  against it.
+- Read the Paseo range from `paseo-plugin.json` in the upstream watcher instead
+  of duplicating it.
+
 ## 0.2.1
 
 - Gate agents in background workspaces using the workspace snapshot as

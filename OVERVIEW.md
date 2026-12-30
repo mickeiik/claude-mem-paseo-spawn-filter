@@ -16,7 +16,7 @@ unchanged. It captures nothing and injects nothing, and it has no Paseo settings
   is not mapped (top-level Paseo sessions have no claude-mem agent type).
 - Other Paseo providers are unsupported and intentionally untouched: opens pass through unchanged,
   with no provider-specific companion, session-id mapping, launch wrap, or environment rewriting.
-- `server/providers/` is an internal seam (OpenCode only). Compatible Paseo range: `>=0.21.3 <0.22.0`.
+- `server/providers/` is an internal seam (OpenCode only). Compatible Paseo range: `>=0.21.3` (manifest minimum, no upper bound).
 
 ## OpenCode behavior
 

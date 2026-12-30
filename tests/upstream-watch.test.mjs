@@ -279,7 +279,8 @@ describe("upstream-watch pure helpers", () => {
     );
     assert.ok(body.includes("Compatibility-contract keyword matches:"));
     assert.ok(body.includes("**Paseo** `v0.21.5`: breaking"));
-    assert.ok(body.includes(">=0.21.3 <0.22.0"));
+    assert.ok(body.includes("Supported Paseo range in `paseo-plugin.json`: `>=0.21.3`"));
+    assert.ok(!body.includes("<0.22.0"));
 
     const quietBody = buildIssueBody({
       report,

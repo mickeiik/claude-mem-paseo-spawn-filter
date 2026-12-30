@@ -10,8 +10,8 @@ credentials, or automation that calls an LLM is included in the repository.
 
 | Component | Supported / recorded version | Verification status |
 | --- | --- | --- |
-| Plugin package | `0.2.1` | Pending release. Workspace/internal provenance and session-remap changes; `npm run typecheck` and `npm test` (69 tests) pass. A fresh disposable live-check is required before tagging. |
-| Paseo | `>=0.21.3 <0.22.0` (from `paseo-plugin.json`) | Latest recorded live verification: `0.21.3` on 2026-12-16 (plus `0.21.3` baseline 2026-12-15). Newer upstream releases are not claimed as live-tested. |
+| Plugin package | `0.2.2` | Pending release. Includes the 0.2.1 workspace/internal provenance and session-remap changes and removes the Paseo manifest upper bound; `npm run typecheck` (against `@getpaseo/plugin` `0.23.2`) and `npm test` (69 tests) pass. The 2026-12-16 Paseo `0.21.3` live-check remains the latest recorded live verification. |
+| Paseo | `>=0.21.3` (from `paseo-plugin.json`) | Minimum verified baseline; no upper bound, so newer releases (including `0.22.4` and `0.23.2`) are not blocked at install time. Latest recorded live verification: `0.21.3` on 2026-12-16 (plus `0.21.3` baseline 2026-12-15). Newer upstream releases are not claimed as live-tested; typecheck against `@getpaseo/plugin` `0.23.2` passed on 2026-12-30. |
 | OpenCode | `2.5.1` | **Supported provider: OpenCode only (V2 plugin API).** Latest recorded live verification: `2.5.1` on 2026-12-16; only provider live-tested end-to-end. All other Paseo providers are unsupported and intentionally untouched (opens pass through unchanged). |
 | claude-mem | `17.11.0` baseline in the watcher | Settings-following contract: `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` and `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT` are read from `~/.claude-mem/settings.json` (or `$CLAUDE_MEM_DATA_DIR/settings.json`) with claude-mem's defaults/precedence, both default `false`. Live-verified 2026-12-16 with claude-mem `17.11.0` plugin + worker in a disposable environment (four-combination matrix, semantic injection both `false` and `true`, runtime settings re-read/buffer flush, fail-open, disable/re-enable). |
 
@@ -60,10 +60,12 @@ Keep these true in code, docs, tests, and maintenance prompts:
    events, and remap changed session IDs while retaining a bounded alias set so
    verdicts remain stable across reloads.
 
-The `requirements.paseo` range in `paseo-plugin.json` is a manifest range, not a
-runtime guarantee. Paseo, OpenCode, and claude-mem change quickly; treat the
-weekly watcher and live-check checklist as drift detection, not proof of
-compatibility with the latest upstream versions.
+The `requirements.paseo` range in `paseo-plugin.json` carries only a minimum
+Paseo version and no upper bound, so upstream releases are not blocked at
+install time. It is a manifest range, not a runtime guarantee. Paseo, OpenCode,
+and claude-mem change quickly; treat the weekly watcher and live-check checklist
+as drift detection, not proof of compatibility with the latest upstream
+versions.
 
 ## Workflows and weekly upstream watcher
 

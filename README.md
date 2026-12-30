@@ -52,8 +52,8 @@ values it finds. It captures nothing and injects nothing.
   opens pass through unchanged; there is no provider-specific companion,
   session-id mapping, launch wrap, or environment rewriting.
 - `server/providers/` is an internal adapter seam; only OpenCode is implemented
-  and registered now. Paseo compatibility range: `>=0.21.3 <0.22.0` (manifest
-  range, not a runtime guarantee).
+  and registered now. Paseo compatibility range: `>=0.21.3` (manifest minimum,
+  no upper bound; not a runtime guarantee).
 
 ## Behavior
 
@@ -102,15 +102,15 @@ paseo agent reload <agent-id>
 Prerequisite: enable Paseo's global **Enable plugins** setting. Paseo plugins run
 unsandboxed with your user privileges; review this repository before installing.
 
-The install examples below pin the `v0.2.1` release tag.
+The install examples below pin the `v0.2.2` release tag.
 
 Install or update a tagged release (release validation requires the exact
 `github:mickeiik/claude-mem-paseo-spawn-filter` source and a `--ref v...`
 example in this file):
 
 ```bash
-paseo plugin install github:mickeiik/claude-mem-paseo-spawn-filter --ref v0.2.1
-paseo plugin update claude-mem-paseo-spawn-filter --ref v0.2.1
+paseo plugin install github:mickeiik/claude-mem-paseo-spawn-filter --ref v0.2.2
+paseo plugin update claude-mem-paseo-spawn-filter --ref v0.2.2
 paseo plugin ls
 paseo plugin logs claude-mem-paseo-spawn-filter
 ```
@@ -151,10 +151,12 @@ modified copy manually. Plugin data under
   injection `false`/`true`, runtime settings edits + buffered capture flush,
   directory-scoped companion coverage, companion-missing fail-open notification
   with normal traffic, and disable/re-enable cleanup all passed.
-- `npm run typecheck` and `npm test` (69 tests) pass for plugin 0.2.1; a fresh
-  disposable live-check is required before tagging 0.2.1. `npm pack --dry-run`
-  passes. See [docs/maintenance.md](docs/maintenance.md) for the recorded
-  evidence, version matrix, maintenance/live-check details, and optional
-  copy-ready prompts in
+- `npm run typecheck` (against `@getpaseo/plugin` 0.23.2) and `npm test` (69
+  tests) pass for plugin 0.2.2; `npm pack --dry-run` passes. The 2026-12-16
+  disposable live-check remains the latest recorded live verification (Paseo
+  0.21.3); Paseo 0.22/0.23 are installable via the `>=0.21.3` manifest minimum
+  but are not claimed as live-tested. See
+  [docs/maintenance.md](docs/maintenance.md) for the recorded evidence, version
+  matrix, maintenance/live-check details, and optional copy-ready prompts in
   [docs/maintenance/LLM/README.md](docs/maintenance/LLM/README.md).
 - [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
