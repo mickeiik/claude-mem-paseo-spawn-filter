@@ -38,9 +38,9 @@ import { errorText, log, pluginDataDir, short } from "./server/shared";
 // - agent.open.before fires BEFORE create.after for a new agent, and its
 //   request carries labels (including "paseo.parent-agent-id" for spawns)
 //   but no top-level parentAgentId field.
-// - Seeding uses the internal DaemonClient (feature-detected, like
-//   better-paseo) because public snapshots lack the direct parentAgentId
-//   field; snapshots do carry labels["paseo.parent-agent-id"].
+// - Seeding uses the internal DaemonClient (feature-detected) because public
+//   snapshots lack the direct parentAgentId field; snapshots do carry
+//   labels["paseo.parent-agent-id"].
 
 export default function contribute(server: PluginServerContext) {
   const dataDir = pluginDataDir();

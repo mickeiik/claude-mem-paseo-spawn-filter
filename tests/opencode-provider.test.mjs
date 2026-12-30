@@ -15,6 +15,7 @@ registerHooks({
 });
 
 const { createOpenCodeProvider } = await import("../server/providers/opencode.ts");
+const { createRegistry } = await import("../server/registry.ts");
 
 describe("opencode provider coverage", { concurrency: false }, () => {
   let tempDir;
@@ -136,5 +137,30 @@ describe("opencode provider coverage", { concurrency: false }, () => {
     assert.equal(existsSync(dest), true, "deleted companion was reinstalled");
     assert.equal(readFileSync(dest, "utf8"), companionSource);
     console.log("PASS ensureCompanionFile recovery");
+  });
+
+  test("observeAgent remaps a changed session id and preserves the old alias", async () => {
+    const dir = mkdtempSync(join(tempDir, "registry-"));
+    const registry = createRegistry(dir);
+    registry.recordEvent("agent-remap", "parent-1", false);
+    registry.setSessionId("agent-remap", "ses_old");
+    const heartbeats = new Map();
+    const provider = makeProvider(heartbeats);
+    provider.observeAgent(
+      { id: "agent-remap" },
+      {},
+      {
+        registry,
+        lookupSnapshot: async () => ({ info: { sessionId: "ses_new" } }),
+      },
+    );
+    const deadline = Date.now() + 1_000;
+    while (registry.get("agent-remap")?.sessionId !== "ses_new" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(registry.get("agent-remap").sessionId, "ses_new");
+    assert.deepEqual(registry.get("agent-remap").previousSessionIds, ["ses_old"]);
+    assert.equal(registry.findBySessionId("ses_old"), registry.get("agent-remap"));
+    assert.equal(registry.findBySessionId("ses_new"), registry.get("agent-remap"));
   });
 });

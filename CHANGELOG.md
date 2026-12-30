@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.1
+
+- Gate agents in background workspaces using the workspace snapshot as
+  positive provenance, and keep that derived gating across later raw
+  background-false agent events.
+- Detect Paseo internal/non-persisted helper agents with a bounded deferred
+  snapshot probe and map their provider session so they are filtered like
+  other background helpers. Titles, prompt text, and unknown sessions are
+  never used for classification.
+- Remap session IDs when an existing agent gets a new provider session, retain
+  a bounded set of previous session aliases, and make verdict requests wait
+  for pending initial mappings or remaps.
+- Extend the registry with a backwards-compatible v2 format and add unit
+  coverage for workspace background, internal helpers, session remapping,
+  aliases, and pending mapping waits.
+- Document the OpenCode V2-only target and add disposable live-check cases for
+  background-workspace helpers, internal helpers, and session remapping.
+  Disposable live-check for 0.2.1 is pending before tagging.
+
 ## 0.2.0
 
 - Reframed the Paseo plugin as an extension of the claude-mem OpenCode plugin

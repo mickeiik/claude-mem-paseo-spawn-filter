@@ -227,24 +227,29 @@ export function createOpenCodeProvider(deps: ProviderDependencies): ProviderAdap
   function learnSessionId(agentId: string, paseo: any, context: ProviderAgentContext) {
     const { registry, lookupSnapshot } = context;
     if (!agentId || learning.has(agentId)) return;
-    if (registry.get(agentId)?.sessionId) return;
     learning.add(agentId);
     void (async () => {
       try {
-        for (let attempt = 0; attempt < 20; attempt += 1) {
-          if (registry.get(agentId)?.sessionId) return;
+        for (let attempt = 0; attempt < 24; attempt += 1) {
           const snap = await lookupSnapshot(paseo, agentId, { bypassCache: true });
-          if (snap.info?.sessionId && registry.setSessionId(agentId, snap.info.sessionId)) {
-            const entry = registry.get(agentId);
-            log("session.mapped", {
-              agentId,
-              sessionId: snap.info.sessionId,
-              gated: (entry?.parentAgentId ?? null) !== null || entry?.background === true,
-              attempts: attempt + 1,
-            });
+          if (snap.info?.sessionId) {
+            const previousSessionId = registry.get(agentId)?.sessionId ?? null;
+            const changed = registry.setSessionId(agentId, snap.info.sessionId);
+            if (changed) {
+              const entry = registry.get(agentId);
+              log("session.mapped", {
+                agentId,
+                sessionId: snap.info.sessionId,
+                previousSessionId,
+                gated: (entry?.parentAgentId ?? null) !== null || entry?.background === true,
+                attempts: attempt + 1,
+              });
+            }
+            // A snapshot session id is definitive for this point in time,
+            // including when it matches the existing mapping.
             return;
           }
-          await new Promise((resolve) => setTimeout(resolve, 100));
+          await new Promise((resolve) => setTimeout(resolve, 50));
         }
       } catch {
         // Mapping is best-effort; verdicts fail open to not-gated.

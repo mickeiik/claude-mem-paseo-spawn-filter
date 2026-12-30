@@ -7,7 +7,7 @@ unchanged. It captures nothing and injects nothing, and it has no Paseo settings
 
 ## Scope and support
 
-- **Supported provider: OpenCode only** — live-tested with Paseo 0.21.3 / OpenCode 2.5.1 / claude-mem 17.11.0 plugin.
+- **Supported provider: OpenCode only (V2 plugin API)** — live-tested with Paseo 0.21.3 / OpenCode 2.5.1 / claude-mem 17.11.0 plugin.
 - **No Paseo settings: follows claude-mem.** Reads `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` and
   `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT` from claude-mem's `$CLAUDE_MEM_DATA_DIR/settings.json` (else
   `~/.claude-mem/settings.json`) using claude-mem's flat/legacy-nested parsing, env overrides, and
@@ -25,8 +25,11 @@ unchanged. It captures nothing and injects nothing, and it has no Paseo settings
 - The companion asks the loopback verdict for session classification plus claude-mem's two skip
   flags, then suppresses capture only for spawned/background + `skipObservations`, and strips
   `<claude-mem-context>` from system prompts and user messages only for spawned/background +
-  `skipContext`. There is no wrapper, dedicated server, discard listener, or env rewriting; if the
-  companion does not load, traffic fails open (normal count) and the user is notified.
+  `skipContext`. Classification uses positive provenance (parent label, agent background,
+  background workspace, or an internal-agent snapshot) and remaps changed session IDs with bounded
+  aliases; titles, prompt text, and unknown sessions never gate a session. There is no wrapper,
+  dedicated server, discard listener, or env rewriting; if the companion does not load, traffic
+  fails open (normal count) and the user is notified.
 
 Detaching makes an agent a root from its next open; native companion-covered sessions resume
 capture/context behavior without reload, and buffered suppressed capture flushes when capture is

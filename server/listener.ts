@@ -19,7 +19,7 @@ export type Heartbeat = {
 
 export type VerdictRegistry = Pick<
   Registry,
-  "findBySessionId" | "findIdBySessionId" | "recentUnmappedCount"
+  "findBySessionId" | "findIdBySessionId" | "recentPendingMappingCount"
 >;
 
 export type Verdict = {
@@ -68,7 +68,7 @@ export async function resolveVerdict(
       // when capture is allowed again.
       return verdict;
     }
-    if (options.registry.recentUnmappedCount() === 0 || Date.now() >= deadline) {
+    if (options.registry.recentPendingMappingCount() === 0 || Date.now() >= deadline) {
       return { gated: false, known: false };
     }
     await new Promise((resolve) => setTimeout(resolve, 75));

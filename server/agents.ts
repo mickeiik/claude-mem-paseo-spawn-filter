@@ -19,8 +19,20 @@ const SNAPSHOT_TIMEOUT_MS = 500;
 const SNAPSHOT_HIT_TTL_MS = 60_000;
 const SNAPSHOT_MISS_TTL_MS = 5_000;
 const SNAPSHOT_CACHE_LIMIT = 500;
+const WORKSPACE_HIT_TTL_MS = 300_000;
+const WORKSPACE_MISS_TTL_MS = 30_000;
+const WORKSPACE_CACHE_LIMIT = 500;
+const PROBE_DEADLINE_MS = 1_200;
+const PROBE_INTERVAL_MS = 40;
 const SEED_PAGE_LIMIT = 200;
 const SEED_MAX_PAGES = 100;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
 
 function sessionIdFromSnapshot(snapshot: any): string | null {
   return (
@@ -44,6 +56,7 @@ function logSnapshotShape(source: "seed" | "refresh", snapshot: Record<string, u
     hasDirectParentAgentId: "parentAgentId" in snapshot,
     hasParentLabel: typeof labels[PARENT_LABEL] === "string",
     background: snapshot.background === true,
+    internal: snapshot.internal === true,
     archived: Boolean(snapshot.archivedAt),
   });
 }
@@ -133,6 +146,7 @@ export function createAgentController(options: {
   type SnapshotInfo = {
     parentAgentId: string | null;
     background: boolean;
+    internal: boolean;
     sessionId: string | null;
   };
   type SnapshotState = "hit" | "miss" | "timeout" | "error" | "cached" | "unavailable";
@@ -186,6 +200,7 @@ export function createAgentController(options: {
         parentAgentId:
           normalizeId((snapshot as any).parentAgentId) ?? parentFromLabels((snapshot as any).labels),
         background: (snapshot as any).background === true,
+        internal: (snapshot as any).internal === true,
         sessionId: sessionIdFromSnapshot(snapshot),
       };
       snapshotCache.set(agentId, { info, expiresAt: now + SNAPSHOT_HIT_TTL_MS });
@@ -196,6 +211,115 @@ export function createAgentController(options: {
       pruneSnapshotCache();
       return { info: null, state: "error", error: errorText(error) };
     }
+  }
+
+  // --- Workspace background lookup (bounded + cached) ----------------------------
+  const workspaceCache = new Map<string, { background: boolean; expiresAt: number }>();
+
+  function pruneWorkspaceCache() {
+    while (workspaceCache.size > WORKSPACE_CACHE_LIMIT) {
+      const oldest = workspaceCache.keys().next().value as string | undefined;
+      if (!oldest) break;
+      workspaceCache.delete(oldest);
+    }
+  }
+
+  async function lookupWorkspaceBackground(
+    paseo: any,
+    workspaceId: string,
+  ): Promise<{ background: boolean; state: "hit" | "cached" | "miss" | "timeout" | "error" | "unavailable" }> {
+    const now = Date.now();
+    const cached = workspaceCache.get(workspaceId);
+    if (cached && cached.expiresAt > now) {
+      return { background: cached.background, state: "cached" };
+    }
+    try {
+      const ref = paseo?.workspaces?.ref?.(workspaceId);
+      if (!ref || typeof ref.refresh !== "function") {
+        return { background: false, state: "unavailable" };
+      }
+      const result = await withTimeout(
+        Promise.resolve().then(() => ref.refresh()),
+        SNAPSHOT_TIMEOUT_MS,
+      );
+      if (result.kind === "timeout") {
+        workspaceCache.set(workspaceId, { background: false, expiresAt: now + WORKSPACE_MISS_TTL_MS });
+        pruneWorkspaceCache();
+        return { background: false, state: "timeout" };
+      }
+      if (result.kind === "error") {
+        workspaceCache.set(workspaceId, { background: false, expiresAt: now + WORKSPACE_MISS_TTL_MS });
+        pruneWorkspaceCache();
+        return { background: false, state: "error" };
+      }
+      const value = result.value as any;
+      const snapshot = value && typeof value === "object" && "workspace" in value ? value.workspace : value;
+      if (!snapshot || typeof snapshot !== "object") {
+        workspaceCache.set(workspaceId, { background: false, expiresAt: now + WORKSPACE_MISS_TTL_MS });
+        pruneWorkspaceCache();
+        return { background: false, state: "miss" };
+      }
+      const background = (snapshot as any).background === true;
+      workspaceCache.set(workspaceId, {
+        background,
+        expiresAt: now + (background ? WORKSPACE_HIT_TTL_MS : WORKSPACE_MISS_TTL_MS),
+      });
+      pruneWorkspaceCache();
+      return { background, state: "hit" };
+    } catch {
+      workspaceCache.set(workspaceId, { background: false, expiresAt: now + WORKSPACE_MISS_TTL_MS });
+      pruneWorkspaceCache();
+      return { background: false, state: "error" };
+    }
+  }
+
+  // --- Deferred snapshot probe (internal agents + session remapping) --------------
+  // Internal Paseo agents are addressable by exact id through snapshots, but they
+  // are only registered after the open hook returns. Poll briefly in the
+  // background; the listener waits on pending mappings while this runs.
+  const probing = new Set<string>();
+
+  function scheduleAgentProbe(agentId: string, paseo: any) {
+    if (!agentId || probing.has(agentId)) return;
+    if (!paseo?.agents?.ref) return;
+    probing.add(agentId);
+    registry.markMappingPending(agentId, true);
+    void (async () => {
+      const startedAt = Date.now();
+      try {
+        while (Date.now() - startedAt <= PROBE_DEADLINE_MS) {
+          const snap = await lookupSnapshot(paseo, agentId, { bypassCache: true });
+          if (snap.info) {
+            if (snap.info.internal) {
+              if (registry.markInternal(agentId)) {
+                log("agent.internal", { agentId });
+              }
+            }
+            if (snap.info.sessionId) {
+              const previousSessionId = registry.get(agentId)?.sessionId ?? null;
+              const changed = registry.setSessionId(agentId, snap.info.sessionId);
+              if (changed) {
+                log("session.mapped", {
+                  agentId,
+                  sessionId: snap.info.sessionId,
+                  previousSessionId,
+                  source: "open.probe",
+                });
+              }
+            }
+            if (snap.info.internal && snap.info.sessionId) break;
+            if (!snap.info.internal && snap.info.sessionId) break;
+          }
+          if (Date.now() - startedAt >= PROBE_DEADLINE_MS) break;
+          await sleep(PROBE_INTERVAL_MS);
+        }
+      } catch {
+        // Probing is best-effort; verdicts fail open if it cannot complete.
+      } finally {
+        registry.markMappingPending(agentId, false);
+        probing.delete(agentId);
+      }
+    })();
   }
 
   // --- Live agent updates (keeps registry fresh on detach / label changes) -------
@@ -294,9 +418,12 @@ export function createAgentController(options: {
 
   async function classifyOpen(request: any, paseo: any) {
     const agentId = typeof request?.agentId === "string" ? request.agentId : "";
+    const providerAdapter = providers.get(request?.provider);
     const labelsUsable = usableLabels(request?.labels);
     const labelParent = parentFromLabels(request?.labels);
     const labelBackground = request?.background === true;
+    const requestInternal = request?.internal === true;
+    const requestWorkspaceBackground = request?.workspaceBackground === true;
     const entry = agentId ? registry.get(agentId) : undefined;
 
     let parentAgentId: string | null = null;
@@ -305,15 +432,20 @@ export function createAgentController(options: {
     let known = false;
     let snapshotUsed = false;
     let snapshotState: SnapshotState | null = null;
+    let workspaceState: string | null = null;
     let inferredRootFromLabels = false;
     let registryUpdated = false;
 
     if (labelsUsable) {
-      // Paseo 0.21.3 sends the agent's current labels here; a cleared parent
-      // label (detach) means the agent is now independent even if the stored
+      // Paseo sends the agent's current labels here; a cleared parent label
+      // (detach) means the agent is now independent even if the stored
       // registry still remembers its old parent.
       parentAgentId = labelParent;
-      background = labelBackground || entry?.background === true;
+      background =
+        labelBackground ||
+        entry?.background === true ||
+        entry?.workspaceBackground === true ||
+        entry?.internal === true;
       known = true;
       inferredRootFromLabels = labelParent === null;
       source.push(labelParent !== null ? "labels" : "labels.absent-parent");
@@ -321,7 +453,7 @@ export function createAgentController(options: {
       if (entry && entry.background === true && !labelBackground) source.push("registry.background");
       if (agentId) {
         const previousParentAgentId = entry?.parentAgentId ?? null;
-        registryUpdated = registry.recordEvent(agentId, parentAgentId, background);
+        registryUpdated = registry.recordEvent(agentId, parentAgentId, labelBackground);
         if (registryUpdated) {
           if (previousParentAgentId !== null && parentAgentId === null) {
             log("agent.detached", {
@@ -331,7 +463,6 @@ export function createAgentController(options: {
               source: "open.before",
             });
           }
-          registry.persist();
         }
       }
     } else if (entry) {
@@ -345,12 +476,13 @@ export function createAgentController(options: {
       snapshotState = snap.state;
       if (snap.info) {
         parentAgentId = snap.info.parentAgentId;
-        background = snap.info.background;
+        background = snap.info.background || snap.info.internal;
         known = true;
         source.push("snapshot");
+        if (snap.info.internal) source.push("snapshot.internal");
         if (agentId) {
-          registryUpdated = registry.recordEvent(agentId, parentAgentId, background);
-          if (registryUpdated) registry.persist();
+          registryUpdated = registry.recordEvent(agentId, parentAgentId, snap.info.background);
+          if (snap.info.internal && registry.markInternal(agentId)) registryUpdated = true;
           if (snap.info.sessionId) registry.setSessionId(agentId, snap.info.sessionId);
         }
       } else {
@@ -358,7 +490,32 @@ export function createAgentController(options: {
       }
     }
 
-    if (entry?.background === true) background = true;
+    if (requestInternal) {
+      background = true;
+      source.push("request.internal");
+      if (agentId && registry.markInternal(agentId)) registryUpdated = true;
+    }
+    if (requestWorkspaceBackground) {
+      background = true;
+      source.push("workspace.background");
+      if (agentId && registry.markWorkspaceBackground(agentId)) registryUpdated = true;
+    }
+
+    const workspaceId = typeof request?.workspaceId === "string" ? request.workspaceId.trim() : "";
+    if (parentAgentId === null && !background && workspaceId && providerAdapter) {
+      const workspace = await lookupWorkspaceBackground(paseo, workspaceId);
+      workspaceState = workspace.state;
+      if (workspace.background) {
+        background = true;
+        source.push("workspace.background");
+        if (agentId && registry.markWorkspaceBackground(agentId)) registryUpdated = true;
+      }
+    }
+
+    const currentEntry = agentId ? registry.get(agentId) : entry;
+    if (currentEntry?.background === true) background = true;
+
+    if (registryUpdated) registry.persist();
 
     parentAgentId = normalizeId(parentAgentId);
     background = background === true;
@@ -368,6 +525,7 @@ export function createAgentController(options: {
       agentId,
       provider: request?.provider ?? null,
       cwd: request?.cwd ?? null,
+      workspaceId: workspaceId || null,
       openReason: request?.reason ?? null,
       purpose: request?.purpose ?? null,
       title: short(request?.title, 70),
@@ -378,15 +536,26 @@ export function createAgentController(options: {
       background,
       labelParent,
       labelBackground,
-      registryEntry: entry
-        ? { parentAgentId: entry.parentAgentId, background: entry.background, source: entry.source }
+      registryEntry: currentEntry
+        ? {
+            parentAgentId: currentEntry.parentAgentId,
+            background: currentEntry.background,
+            workspaceBackground: currentEntry.workspaceBackground,
+            internal: currentEntry.internal,
+            source: currentEntry.source,
+          }
         : null,
       registryUpdated,
       snapshotUsed,
       snapshotState,
+      workspaceState,
       inferredRootFromLabels,
       mode: GATE_MODE,
     };
+
+    if (providerAdapter && agentId) {
+      scheduleAgentProbe(agentId, paseo);
+    }
 
     if (!wouldGate) {
       log("open.classify", { ...base, action: "unchanged" });
@@ -397,7 +566,7 @@ export function createAgentController(options: {
         const skipEnabled =
           claudeMemSettings?.skipObservations === true ||
           claudeMemSettings?.skipContext === true;
-        if (skipEnabled && providers.get(request?.provider)) {
+        if (skipEnabled && providerAdapter) {
           notifyFailOpenFailure("unknown-classification", base);
         }
       }
@@ -427,7 +596,6 @@ export function createAgentController(options: {
       return request;
     }
 
-    const providerAdapter = providers.get(request?.provider);
     if (!providerAdapter) {
       // Only OpenCode + the claude-mem OpenCode plugin is supported. Other
       // Paseo providers are intentionally untouched (normal behavior).

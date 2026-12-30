@@ -12,8 +12,8 @@ values it finds. It captures nothing and injects nothing.
 
 ## Scope and supported provider
 
-- **Supported provider: OpenCode only** — live-tested with Paseo 0.21.3 /
-  OpenCode 2.5.1 / claude-mem 17.11.0 plugin.
+- **Supported provider: OpenCode only (V2 plugin API)** — live-tested with
+  Paseo 0.21.3 / OpenCode 2.5.1 / claude-mem 17.11.0 plugin.
 - **claude-mem settings are the single source of truth.** On each open/verdict
   the plugin reads claude-mem's own settings:
   - `$CLAUDE_MEM_DATA_DIR/settings.json`, otherwise
@@ -57,9 +57,12 @@ values it finds. It captures nothing and injects nothing.
 
 ## Behavior
 
-- **Applies to:** spawned agents (`parentAgentId != null`) and `background`
-  helpers. **Never applies to:** user-launched root agents or sessions outside
-  Paseo.
+- **Applies to:** spawned agents (`parentAgentId != null`), background agents,
+  Paseo internal/non-persisted helper agents, and agents in background
+  workspaces. Classification uses positive provenance only; titles, prompt text,
+  and unknown sessions never gate a session. Session IDs are remapped when an
+  existing agent gets a new provider session. **Never applies to:** normal
+  user-launched root agents or sessions outside Paseo.
 - **OpenCode enforcement path:** the plugin auto-installs its companion into
   `~/.config/opencode/plugins/claude-mem-paseo-spawn-filter.js`; OpenCode
   servers load it at their next prompt (tested without restart on 2.5.1;
@@ -99,15 +102,15 @@ paseo agent reload <agent-id>
 Prerequisite: enable Paseo's global **Enable plugins** setting. Paseo plugins run
 unsandboxed with your user privileges; review this repository before installing.
 
-The install examples below pin the `v0.2.0` release tag.
+The install examples below pin the `v0.2.1` release tag.
 
 Install or update a tagged release (release validation requires the exact
 `github:mickeiik/claude-mem-paseo-spawn-filter` source and a `--ref v...`
 example in this file):
 
 ```bash
-paseo plugin install github:mickeiik/claude-mem-paseo-spawn-filter --ref v0.2.0
-paseo plugin update claude-mem-paseo-spawn-filter --ref v0.2.0
+paseo plugin install github:mickeiik/claude-mem-paseo-spawn-filter --ref v0.2.1
+paseo plugin update claude-mem-paseo-spawn-filter --ref v0.2.1
 paseo plugin ls
 paseo plugin logs claude-mem-paseo-spawn-filter
 ```
@@ -148,7 +151,8 @@ modified copy manually. Plugin data under
   injection `false`/`true`, runtime settings edits + buffered capture flush,
   directory-scoped companion coverage, companion-missing fail-open notification
   with normal traffic, and disable/re-enable cleanup all passed.
-- `npm run typecheck` and `npm test` (59 tests) pass; `npm pack --dry-run`
+- `npm run typecheck` and `npm test` (69 tests) pass for plugin 0.2.1; a fresh
+  disposable live-check is required before tagging 0.2.1. `npm pack --dry-run`
   passes. See [docs/maintenance.md](docs/maintenance.md) for the recorded
   evidence, version matrix, maintenance/live-check details, and optional
   copy-ready prompts in

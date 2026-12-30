@@ -40,7 +40,7 @@ describe("gate verdict listener", () => {
           : undefined,
       findIdBySessionId: (sessionId) =>
         sessionId === "ses_spawned" ? "agent-spawned" : null,
-      recentUnmappedCount: () => 0,
+      recentPendingMappingCount: () => 0,
     };
     const readSettings = () =>
       readClaudeMemSubagentSettings({ env: {}, settingsPath });
@@ -98,5 +98,45 @@ describe("gate verdict listener", () => {
     });
 
     assert.deepEqual(await verdict("ses_root"), { gated: false, known: false });
+  });
+
+  test("waits for a pending session remap and preserves old aliases", async () => {
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS: "true",
+        CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT: "true",
+      }),
+    );
+    let currentSession = "ses_old";
+    let pending = true;
+    const entry = { parentAgentId: "parent-1", background: false };
+    const registry = {
+      findBySessionId: (sessionId) =>
+        sessionId === currentSession || sessionId === "ses_old" ? entry : undefined,
+      findIdBySessionId: (sessionId) =>
+        sessionId === currentSession || sessionId === "ses_old" ? "agent-remap" : null,
+      recentPendingMappingCount: () => (pending ? 1 : 0),
+    };
+    const readSettings = () =>
+      readClaudeMemSubagentSettings({ env: {}, settingsPath });
+    setTimeout(() => {
+      currentSession = "ses_new";
+      pending = false;
+    }, 120);
+    const verdict = await resolveVerdict("ses_new", {
+      registry,
+      readSettings,
+      deadlineMs: 1_000,
+      logVerdict: false,
+    });
+    assert.deepEqual(verdict, {
+      gated: true,
+      known: true,
+      agentId: "agent-remap",
+      skipObservations: true,
+      skipContext: true,
+    });
+    assert.equal(registry.findBySessionId("ses_old"), entry);
   });
 });
