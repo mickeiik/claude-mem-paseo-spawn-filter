@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.3
+
+- Fix the host-daemon connection on Paseo `0.22+`: resolve the same-user
+  `ownerEndpoint` Unix socket and connect with `ws+unix` (no legacy
+  credential), while retaining the older `listen` + local credential helper/file
+  fallback. Paseo `0.23.x` no longer exports `readLocalCredentialForTarget`,
+  which had left the plugin unable to seed/observe agents or install its
+  companion (fail-open) on newer Paseo releases.
+- Add host-daemon connection-resolution tests (74 tests total).
+- Passed the 2026-01-02 disposable live-check on Paseo `0.23.3` / OpenCode
+  `2.7.0` / claude-mem plugin+worker `18.4.0` with a deterministic local
+  OpenAI-compatible mock provider: install/status, helper-like root control,
+  four-combination flag matrix on spawned and background-workspace agents with
+  semantic injection `false`/`true`, memory tools, runtime settings edit with
+  buffered capture flush, internal/non-persisted helper provenance, session-id
+  remap with bounded alias, companion-missing fail-open notification, modified
+  companion preservation, and disable/re-enable cleanup.
+- Update the version matrix, README, and overview with the recorded live-test
+  evidence.
+
 ## 0.2.2
 
 - Remove the Paseo manifest upper bound: `requirements.paseo` is now

@@ -13,7 +13,8 @@ values it finds. It captures nothing and injects nothing.
 ## Scope and supported provider
 
 - **Supported provider: OpenCode only (V2 plugin API)** — live-tested with
-  Paseo 0.21.3 / OpenCode 2.5.1 / claude-mem 17.11.0 plugin.
+  Paseo 0.23.3 / OpenCode 2.7.0 / claude-mem 18.4.0 plugin (2026-01-02; earlier
+  baseline: Paseo 0.21.3 / OpenCode 2.5.1 / claude-mem 17.11.0).
 - **claude-mem settings are the single source of truth.** On each open/verdict
   the plugin reads claude-mem's own settings:
   - `$CLAUDE_MEM_DATA_DIR/settings.json`, otherwise
@@ -65,8 +66,8 @@ values it finds. It captures nothing and injects nothing.
   user-launched root agents or sessions outside Paseo.
 - **OpenCode enforcement path:** the plugin auto-installs its companion into
   `~/.config/opencode/plugins/claude-mem-paseo-spawn-filter.js`; OpenCode
-  servers load it at their next prompt (tested without restart on 2.5.1;
-  upstream does not promise restart-free loading).
+  servers load it at their next prompt (tested without restart on 2.5.1 and
+  2.7.0; upstream does not promise restart-free loading).
   - On each session the companion asks the plugin's loopback verdict endpoint
     for the Paseo classification and claude-mem's two skip flags.
   - Capture is suppressed in-process only when the session is spawned/background
@@ -102,15 +103,15 @@ paseo agent reload <agent-id>
 Prerequisite: enable Paseo's global **Enable plugins** setting. Paseo plugins run
 unsandboxed with your user privileges; review this repository before installing.
 
-The install examples below pin the `v0.2.2` release tag.
+The install examples below pin the `v0.2.3` release tag.
 
 Install or update a tagged release (release validation requires the exact
 `github:mickeiik/claude-mem-paseo-spawn-filter` source and a `--ref v...`
 example in this file):
 
 ```bash
-paseo plugin install github:mickeiik/claude-mem-paseo-spawn-filter --ref v0.2.2
-paseo plugin update claude-mem-paseo-spawn-filter --ref v0.2.2
+paseo plugin install github:mickeiik/claude-mem-paseo-spawn-filter --ref v0.2.3
+paseo plugin update claude-mem-paseo-spawn-filter --ref v0.2.3
 paseo plugin ls
 paseo plugin logs claude-mem-paseo-spawn-filter
 ```
@@ -142,20 +143,25 @@ modified copy manually. Plugin data under
 
 ## Status and verification
 
-- Live-tested baseline: Paseo 0.21.3 / OpenCode 2.5.1 / claude-mem 17.11.0
-  plugin.
+- Latest live-tested stack: Paseo 0.23.3 / OpenCode 2.7.0 / claude-mem 18.4.0
+  plugin (2026-01-02; plugin source `d265e47`, released in `v0.2.3`). Earlier
+  baseline: Paseo 0.21.3 / OpenCode 2.5.1 / claude-mem 17.11.0 plugin.
+- 2026-01-02 disposable live-check (Paseo 0.23.3, OpenCode 2.7.0, claude-mem
+  plugin+worker 18.4.0, isolated environment with deterministic local
+  OpenAI-compatible mock model/observer): install/status, helper-like root
+  control, four flag combinations on spawned and background-workspace agents
+  with semantic injection `false`/`true`, memory tools, runtime settings edits
+  + buffered capture flush, internal/non-persisted helper provenance, session-id
+  remap with bounded alias, companion-missing fail-open notification, modified
+  companion preservation, and disable/re-enable cleanup all passed.
 - 2026-12-16 disposable live-check (plugin 0.2.0, Paseo 0.21.3, OpenCode 2.5.1,
-  claude-mem plugin+worker 17.11.0, isolated environment with deterministic
-  local OpenAI-compatible mock model/observer): four flag combinations on
-  spawned sessions plus a `background:true` helper, root controls, semantic
-  injection `false`/`true`, runtime settings edits + buffered capture flush,
+  claude-mem plugin+worker 17.11.0): four flag combinations on spawned sessions
+  plus a `background:true` helper, root controls, semantic injection
+  `false`/`true`, runtime settings edits + buffered capture flush,
   directory-scoped companion coverage, companion-missing fail-open notification
   with normal traffic, and disable/re-enable cleanup all passed.
-- `npm run typecheck` (against `@getpaseo/plugin` 0.23.2) and `npm test` (69
-  tests) pass for plugin 0.2.2; `npm pack --dry-run` passes. The 2026-12-16
-  disposable live-check remains the latest recorded live verification (Paseo
-  0.21.3); Paseo 0.22/0.23 are installable via the `>=0.21.3` manifest minimum
-  but are not claimed as live-tested. See
+- `npm run typecheck` (against `@getpaseo/plugin` 0.23.2) and `npm test` (74
+  tests) pass for plugin 0.2.3; `npm pack --dry-run` passes. See
   [docs/maintenance.md](docs/maintenance.md) for the recorded evidence, version
   matrix, maintenance/live-check details, and optional copy-ready prompts in
   [docs/maintenance/LLM/README.md](docs/maintenance/LLM/README.md).

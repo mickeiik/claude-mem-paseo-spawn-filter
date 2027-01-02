@@ -7,7 +7,7 @@ unchanged. It captures nothing and injects nothing, and it has no Paseo settings
 
 ## Scope and support
 
-- **Supported provider: OpenCode only (V2 plugin API)** — live-tested with Paseo 0.21.3 / OpenCode 2.5.1 / claude-mem 17.11.0 plugin.
+- **Supported provider: OpenCode only (V2 plugin API)** — live-tested with Paseo 0.23.3 / OpenCode 2.7.0 / claude-mem 18.4.0 plugin (2026-01-02; earlier baseline: Paseo 0.21.3 / OpenCode 2.5.1 / claude-mem 17.11.0).
 - **No Paseo settings: follows claude-mem.** Reads `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` and
   `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT` from claude-mem's `$CLAUDE_MEM_DATA_DIR/settings.json` (else
   `~/.claude-mem/settings.json`) using claude-mem's flat/legacy-nested parsing, env overrides, and

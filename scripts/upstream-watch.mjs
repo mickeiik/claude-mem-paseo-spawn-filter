@@ -32,7 +32,7 @@ const NPM_PACKAGES = {
   opencode: "@opencode/plugin",
   claudeMem: "claude-mem",
 };
-const PACKAGE_VERSION = "0.2.2";
+const PACKAGE_VERSION = "0.2.3";
 const PACKAGE_PASEO_RANGE = JSON.parse(
   readFileSync(new URL("../paseo-plugin.json", import.meta.url), "utf8"),
 ).requirements.paseo;

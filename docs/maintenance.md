@@ -10,10 +10,10 @@ credentials, or automation that calls an LLM is included in the repository.
 
 | Component | Supported / recorded version | Verification status |
 | --- | --- | --- |
-| Plugin package | `0.2.2` | Pending release. Includes the 0.2.1 workspace/internal provenance and session-remap changes and removes the Paseo manifest upper bound; `npm run typecheck` (against `@getpaseo/plugin` `0.23.2`) and `npm test` (69 tests) pass. The 2026-12-16 Paseo `0.21.3` live-check remains the latest recorded live verification. |
-| Paseo | `>=0.21.3` (from `paseo-plugin.json`) | Minimum verified baseline; no upper bound, so newer releases (including `0.22.4` and `0.23.2`) are not blocked at install time. Latest recorded live verification: `0.21.3` on 2026-12-16 (plus `0.21.3` baseline 2026-12-15). Newer upstream releases are not claimed as live-tested; typecheck against `@getpaseo/plugin` `0.23.2` passed on 2026-12-30. |
-| OpenCode | `2.5.1` | **Supported provider: OpenCode only (V2 plugin API).** Latest recorded live verification: `2.5.1` on 2026-12-16; only provider live-tested end-to-end. All other Paseo providers are unsupported and intentionally untouched (opens pass through unchanged). |
-| claude-mem | `17.11.0` baseline in the watcher | Settings-following contract: `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` and `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT` are read from `~/.claude-mem/settings.json` (or `$CLAUDE_MEM_DATA_DIR/settings.json`) with claude-mem's defaults/precedence, both default `false`. Live-verified 2026-12-16 with claude-mem `17.11.0` plugin + worker in a disposable environment (four-combination matrix, semantic injection both `false` and `true`, runtime settings re-read/buffer flush, fail-open, disable/re-enable). |
+| Plugin package | `0.2.3` | Released 2026-01-02 (`v0.2.3`). Fixes the host-daemon connection on Paseo 0.22+ by using the same-user `ownerEndpoint` Unix socket (`ws+unix`, no legacy credential) while retaining the older `listen` + local credential helper/file fallback; includes the 0.2.1 workspace/internal provenance and session-remap changes and removes the Paseo manifest upper bound. `npm run typecheck` (against `@getpaseo/plugin` `0.23.2`) and `npm test` (74 tests) pass; `npm pack --dry-run` passes. Live-verified 2026-01-02 (plugin source `d265e47`, released in `v0.2.3`) on Paseo `0.23.3` / OpenCode `2.7.0` / claude-mem `18.4.0`. |
+| Paseo | `>=0.21.3` (from `paseo-plugin.json`) | Minimum verified baseline; no upper bound, so newer releases (including `0.22.4` and `0.23.3`) are not blocked at install time. Latest recorded live verification: `0.23.3` on 2026-01-02 (earlier: `0.21.3` on 2026-12-16 and 2026-12-15). Typecheck against `@getpaseo/plugin` `0.23.2` passed on 2026-12-30. |
+| OpenCode | `2.7.0` | **Supported provider: OpenCode only (V2 plugin API).** Latest recorded live verification: `2.7.0` on 2026-01-02 (earlier: `2.5.1` on 2026-12-16); only provider live-tested end-to-end. All other Paseo providers are unsupported and intentionally untouched (opens pass through unchanged). |
+| claude-mem | `18.4.0` | Settings-following contract: `CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS` and `CLAUDE_MEM_SKIP_SUBAGENT_CONTEXT` are read from `~/.claude-mem/settings.json` (or `$CLAUDE_MEM_DATA_DIR/settings.json`) with claude-mem's defaults/precedence, both default `false`. Live-verified 2026-01-02 with claude-mem `18.4.0` plugin + worker in a disposable environment (four-combination matrix on spawned and background-workspace agents, semantic injection both `false` and `true`, runtime settings re-read/buffer flush, helper provenance, session remap, fail-open, disable/re-enable). Earlier `17.11.0` baseline live-verified 2026-12-16. |
 
 ## Design invariants
 
@@ -173,6 +173,67 @@ and security updates are enabled in repository settings. Dependency pull
 requests go through CI and human review/merge; releases remain tag-driven.
 
 ## Recorded live-check evidence
+
+**2026-01-02 — plugin source `d265e47` (released in `0.2.3`):** disposable
+environment (temporary `PASEO_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
+`CLAUDE_MEM_DATA_DIR`, workspaces; isolated network namespace with host port
+forwarding disabled; no production config/data or secrets used) on Paseo
+`0.23.3` / OpenCode `2.7.0` / claude-mem plugin+worker `18.4.0`, with a
+deterministic local OpenAI-compatible mock provider for OpenCode agents and
+claude-mem observer/summary requests (real Paseo, OpenCode, claude-mem
+hooks/worker HTTP+DB, gate, and companion were exercised). All checks passed
+(296 main-run assertions plus 17 in the separate companion-missing fail-open
+run).
+
+- **Correction found and fixed before tagging:** on Paseo 0.23.x the plugin
+  failed to connect to the host daemon because
+  `@getpaseo/server/daemon-control` no longer exports
+  `readLocalCredentialForTarget`; `plugin.dir.unavailable`/`seed.unavailable`
+  left the companion uninstalled and plugin metadata unseeded (fail-open). The
+  host-daemon connection now uses the daemon's `ownerEndpoint` Unix socket
+  (`ws+unix://...:/ws`, no credential) on Paseo 0.22+, retaining the legacy
+  `listen` + credential helper/file fallback.
+- **Install/status:** plugin running from the disposable checkout with
+  `plugin.dir.resolved` and `companion.installed`; companion copied
+  byte-identically to the disposable OpenCode plugins directory; `gate-token`
+  existed only in disposable plugin-data (mode 600); no Paseo settings/UI,
+  wrapper, dedicated-server fallback, or `CLAUDE_MEM_WORKER_URL` injection.
+- **Roots:** helper-like root title (`Branch name generator`) remained a root;
+  roots captured observations and received `<claude-mem-context>` in every flag
+  combination and with semantic injection both `false` and `true`; root
+  `claude_mem_search` (OpenCode 2.7 Code Mode `execute` → `tools.claude_mem_search`)
+  returned the seeded observation.
+- **Flag matrix (spawned + background-workspace agents, semantic `false` and
+  `true`):** `false/false` capture + context (plugin no-op);
+  `true/false` capture suppressed, context and memory tools present;
+  `false/true` capture present, context stripped from system prompts and user
+  messages (including semantic recall), memory tools present;
+  `true/true` capture and context both absent, memory tools present. Background
+  workspace provenance was classified/gated; roots still received recall in
+  semantic-injection runs.
+- **Runtime settings edit + buffer flush:** TT→FF edit without plugin/worker
+  reload changed the next verdict/prompt and flushed the previously suppressed
+  buffered capture to the worker (session row created; first prompt observed by
+  the worker).
+- **Helper provenance:** an internal non-persisted Paseo auto-name helper
+  (`Branch name generator`) was detected by the deferred snapshot probe
+  (`agent.internal`), gated, stripped of context, had no claude-mem session row,
+  and was absent from the Paseo agents table. A spawned agent's provider session
+  ID was swapped (simulated with an existing OpenCode session row in disposable
+  DB state, daemon restart) and remapped; the old ID remained a bounded gated
+  alias, both old/new verdicts mapped to the agent, and capture stayed
+  suppressed.
+- **Fail-open alongside coverage disable/re-enable:** modified user companion
+  copy was preserved on disable (not removed); new sessions and a cached gated
+  session after the 62 s TTL followed claude-mem normally with the gate down;
+  disable stopped the plugin process and closed loopback `37999`; re-enable
+  recreated a byte-identical companion, restarted the gate process, and restored
+  filtering; a clean disable removed the byte-identical companion and logged
+  `companion.removed`. A separate run from a companion-less checkout copy logged
+  `companion.source_missing`, `companion-not-covered`, and sent the
+  `companion-not-loading` coverage notification while spawned capture/context
+  proceeded normally with no `gate.applied` path.
+- Temp processes and directories were cleaned after evidence capture.
 
 **2026-12-16 — plugin `0.2.0`:** disposable environment
 (temporary `PASEO_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
