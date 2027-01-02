@@ -176,7 +176,7 @@ export function createOpenCodeProvider(deps: ProviderDependencies): ProviderAdap
           void sendPaseoNotification(
             {
               title: "OpenCode companion is not loading",
-              body: "claude-mem Paseo spawn filter could not confirm its OpenCode companion loaded. Spawned/background OpenCode agents will not be filtered until this is fixed. Check the companion file in the OpenCode plugins directory, the Paseo/OpenCode plugin logs, and your Paseo/OpenCode versions; see plugin logs for details.",
+              body: "claude-mem spawn filter is inactive until the companion loads. See Paseo plugin logs.",
               key: "companion-not-loading",
             },
             { kind: "companion-not-loading", cwd },

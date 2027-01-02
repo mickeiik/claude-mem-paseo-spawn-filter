@@ -82,6 +82,22 @@ values it finds. It captures nothing and injects nothing.
   reason and cwd for fail-open alerts; companion coverage failure once per
   cwd+mtime per process). Delivery is not guaranteed.
 
+## Notifications
+
+The plugin sends short, best-effort OS notifications through Paseo; Paseo keeps
+no in-app notification history. Messages are intentionally brief so they fit
+desktop notification toasts—full details are in the plugin logs
+(`paseo plugin logs claude-mem-paseo-spawn-filter`) and the Paseo daemon log.
+
+- **OpenCode companion is not loading** — the refresh-assisted bootstrap could
+  not prove the companion loaded for that directory, so spawned/background
+  OpenCode agents are not filtered there until fixed. Check the companion file
+  in the OpenCode plugins directory and the plugin logs.
+- **claude-mem gate failed open** — `agent.open.before` errored or an agent
+  could not be classified, so the open proceeded unfiltered and its claude-mem
+  traffic may be recorded. When the affected agent is known, clicking the
+  notification opens it in Paseo. Check the plugin logs.
+
 ## Detaching a spawned agent
 
 `paseo agent detach <agent-id>` clears the parent label; the agent is treated as

@@ -1,26 +1,33 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type {
+  PluginNotificationSendInput,
+  PluginServerContext,
+} from "@getpaseo/plugin/server";
 import { errorText, log } from "./shared";
 
 const FAIL_OPEN_NOTIFY_WINDOW_MS = 300_000;
 const FAIL_OPEN_NOTIFY_MAX_ENTRIES = 200;
 
-const FAIL_OPEN_NOTIFICATION_TEXT: Record<string, { title: string; body: string }> = {
-  "open-before-error": {
-    title: "claude-mem gate failed open: open hook error",
-    body: "agent.open.before threw while classifying a Paseo agent, so the open proceeded unchanged (fail-open). Its claude-mem traffic may be recorded. Check Paseo and provider integration logs and versions.",
-  },
-  "unknown-classification": {
-    title: "claude-mem gate failed open: agent classification unknown",
-    body: "An agent open could not be classified (no usable labels, registry entry, or snapshot), so it proceeded unchanged (fail-open). Its claude-mem traffic may be recorded. Check Paseo and provider integration logs and versions.",
-  },
+// Desktop notifications truncate long text and dismiss quickly. Keep titles
+// and bodies short enough to read at a glance; full details live in the plugin
+// logs (see README Notifications).
+const FAIL_OPEN_NOTIFICATION_TITLE = "claude-mem gate failed open";
+const FAIL_OPEN_NOTIFICATION_BODY: Record<string, string> = {
+  "open-before-error":
+    "Agent open hook errored; filtering skipped, memory may be recorded. See plugin logs.",
+  "unknown-classification":
+    "Agent could not be classified; filtering skipped, memory may be recorded. See plugin logs.",
 };
+const FAIL_OPEN_FALLBACK_BODY =
+  "Agent opened unfiltered; memory may be recorded. See plugin logs.";
+
+type PaseoNotification = PluginNotificationSendInput & { key: string };
 
 export function createNotifier(server: PluginServerContext) {
   // --- Notifications (non-blocking, never throw) ---------------------------------
   // Sends through the host's notification surface and logs the outcome. Failure
   // to notify must never affect filtering or an agent open.
   async function sendPaseoNotification(
-    notification: { title: string; body: string; key: string },
+    notification: PaseoNotification,
     meta: Record<string, unknown>,
     legacyFailureLog?: string,
   ): Promise<void> {
@@ -88,21 +95,24 @@ export function createNotifier(server: PluginServerContext) {
         failOpenNotifyAt.delete(oldest);
       }
       failOpenNotifyAt.set(rateKey, now);
-      const text = FAIL_OPEN_NOTIFICATION_TEXT[reason] ?? {
-        title: `claude-mem gate failed open: ${reason}`,
-        body: "A spawned or background agent opened without the claude-mem gate (fail-open). Its claude-mem traffic may be recorded. Check Paseo and provider integration logs and versions.",
-      };
+      const body = FAIL_OPEN_NOTIFICATION_BODY[reason] ?? FAIL_OPEN_FALLBACK_BODY;
+      const agentId =
+        typeof detail.agentId === "string" && detail.agentId.trim().length > 0
+          ? detail.agentId.trim()
+          : null;
       void sendPaseoNotification(
         {
-          title: text.title,
-          body: text.body,
+          title: FAIL_OPEN_NOTIFICATION_TITLE,
+          body,
           key: `fail-open-${reason}`,
+          // Opening the affected agent is more useful than a no-op focus.
+          ...(agentId ? { open: { type: "agent" as const, agentId } } : {}),
         },
         {
           kind: "fail-open",
           reason,
           cwd,
-          agentId: detail.agentId ?? null,
+          agentId,
           provider: detail.provider ?? null,
           classification: detail.classification ?? null,
           skipReason: detail.skipReason ?? null,

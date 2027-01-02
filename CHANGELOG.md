@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Shorten plugin notification titles and bodies so they fit desktop
+  notification toasts, and make fail-open notifications open the affected agent
+  in Paseo when its id is known.
+- Document notification meanings, rate limits, and where full details are
+  logged.
+
 ## 0.2.3
 
 - Fix the host-daemon connection on Paseo `0.22+`: resolve the same-user

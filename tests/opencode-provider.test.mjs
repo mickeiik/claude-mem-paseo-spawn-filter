@@ -98,6 +98,31 @@ describe("opencode provider coverage", { concurrency: false }, () => {
     assert.equal(provider.companionCovered(dirA), false, "expired heartbeat is not coverage");
   });
 
+  test("companion coverage failure sends a short notification", async () => {
+    const dest = join(configDir, "plugins", "claude-mem-paseo-spawn-filter.js");
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, companionSource);
+    notifications.length = 0;
+    const provider = makeProvider(new Map());
+    const cwd = "/tmp/provider-notify-cwd";
+
+    const covered = await provider.tryRefreshCover(cwd, {});
+    assert.equal(covered, false);
+    assert.equal(notifications.length, 1);
+    const [{ notification, meta }] = notifications;
+    assert.equal(notification.title, "OpenCode companion is not loading");
+    assert.equal(
+      notification.body,
+      "claude-mem spawn filter is inactive until the companion loads. See Paseo plugin logs.",
+    );
+    assert.equal(notification.key, "companion-not-loading");
+    assert.equal(notification.open, undefined);
+    assert.ok(notification.title.length <= 40);
+    assert.ok(notification.body.length <= 110);
+    assert.equal(meta.kind, "companion-not-loading");
+    assert.equal(meta.cwd, cwd);
+  });
+
   test("ensureCompanionFile cache recovers after the destination is deleted", async () => {
     const dest = join(configDir, "plugins", "claude-mem-paseo-spawn-filter.js");
     rmSync(dest, { force: true });
