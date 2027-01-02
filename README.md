@@ -119,15 +119,15 @@ paseo agent reload <agent-id>
 Prerequisite: enable Paseo's global **Enable plugins** setting. Paseo plugins run
 unsandboxed with your user privileges; review this repository before installing.
 
-The install examples below pin the `v0.2.3` release tag.
+The install examples below pin the `v0.2.4` release tag.
 
 Install or update a tagged release (release validation requires the exact
 `github:mickeiik/claude-mem-paseo-spawn-filter` source and a `--ref v...`
 example in this file):
 
 ```bash
-paseo plugin install github:mickeiik/claude-mem-paseo-spawn-filter --ref v0.2.3
-paseo plugin update claude-mem-paseo-spawn-filter --ref v0.2.3
+paseo plugin install github:mickeiik/claude-mem-paseo-spawn-filter --ref v0.2.4
+paseo plugin update claude-mem-paseo-spawn-filter --ref v0.2.4
 paseo plugin ls
 paseo plugin logs claude-mem-paseo-spawn-filter
 ```
@@ -176,9 +176,11 @@ modified copy manually. Plugin data under
   `false`/`true`, runtime settings edits + buffered capture flush,
   directory-scoped companion coverage, companion-missing fail-open notification
   with normal traffic, and disable/re-enable cleanup all passed.
-- `npm run typecheck` (against `@getpaseo/plugin` 0.23.2) and `npm test` (74
-  tests) pass for plugin 0.2.3; `npm pack --dry-run` passes. See
-  [docs/maintenance.md](docs/maintenance.md) for the recorded evidence, version
-  matrix, maintenance/live-check details, and optional copy-ready prompts in
-  [docs/maintenance/LLM/README.md](docs/maintenance/LLM/README.md).
+- `npm run typecheck` (against `@getpaseo/plugin` 0.23.2) and `npm test` (77
+  tests) pass for plugin 0.2.4; `npm pack --dry-run` passes. The 0.2.4 change
+  only shortens notification copy and adds a click target to fail-open
+  notifications, so the 2026-01-02 live-check remains the latest recorded live
+  verification. See [docs/maintenance.md](docs/maintenance.md) for the recorded
+  evidence, version matrix, maintenance/live-check details, and optional
+  copy-ready prompts in [docs/maintenance/LLM/README.md](docs/maintenance/LLM/README.md).
 - [Changelog](CHANGELOG.md) · [MIT License](LICENSE)

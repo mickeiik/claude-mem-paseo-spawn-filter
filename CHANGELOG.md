@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.4
 
 - Shorten plugin notification titles and bodies so they fit desktop
   notification toasts, and make fail-open notifications open the affected agent
-  in Paseo when its id is known.
+  in Paseo when its id is known. Add notification copy/length, open-target, and
+  rate-limit tests (77 tests total).
 - Document notification meanings, rate limits, and where full details are
   logged.
 

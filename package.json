@@ -1,7 +1,7 @@
 {
   "name": "claude-mem-paseo-spawn-filter",
   "private": true,
-  "version": "0.2.3",
+  "version": "0.2.4",
   "license": "MIT",
   "files": [
     "paseo-plugin.json",
